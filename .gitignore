@@ -1,0 +1,54 @@
+# Temporary & debug files
+tmp/
+tmp_*
+*.log
+*.bak
+*.orig
+*.rej
+
+# Python caches
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Compiled binaries & build outputs
+bin/
+out/*
+!out/ko/
+!out/release_vendor_odm/
+out/ko/*
+!out/ko/SHA256SUMS.txt
+out/release_vendor_odm/*
+!out/release_vendor_odm/README.txt
+!out/release_vendor_odm/SHA256SUMS.txt
+
+# Keep only core build/repack scripts in scripts/ (ignore one-off debug & ROM-specific scripts)
+scripts/*
+!scripts/build_13t_vendor_odm.sh
+!scripts/wsl_build_k73_modules.sh
+!scripts/repack_kernel_images.sh
+!scripts/patch_vendor_boot_nomiext.py
+!scripts/patch_vendor_boot_modules.py
+!scripts/patch_boot_arcanekernel.py
+!scripts/build_dsu_from_dna.sh
+!scripts/install_dna_dsu.sh
+!scripts/wait_dsu_install.sh
+!scripts/zip64store.c
+!scripts/wsl_build_tools.sh
+!scripts/extract_payload_from_zip.py
+
+# Images, archives, APKs, native binaries & keys
+*.img
+*.zip
+*.tar
+*.tar.gz
+*.apk
+*.ko
+*.ko.unstripped
+*.so
+*.pem
+*.der
+*.key
+*.pk8
+*.jks
+*.keystore

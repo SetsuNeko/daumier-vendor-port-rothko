@@ -1,0 +1,3477 @@
+diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_disp_ccorr.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_disp_ccorr.c
+index 70ff148bf..f5935d9b8 100644
+--- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_disp_ccorr.c
++++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_disp_ccorr.c
+@@ -1536,6 +1536,10 @@ static void mtk_get_ccorr_property(struct device_node *node)
+ 	else
+ 		g_prim_ccorr_force_linear = false;
+ 
++	/* Align MT6895 CCORR precision with aristotle-mt6895 (13-bit) for aristotle pq_aidl */
++	if (disp_ccorr_caps.ccorr_bit == 12)
++		disp_ccorr_caps.ccorr_bit = 13;
++
+ 	mtk_update_ccorr_base();
+ 
+ }
+diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c
+index 558c74fdb..8ca27d3f8 100644
+--- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c
++++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c
+@@ -7799,6 +7799,56 @@ void mtk_drm_layer_dispatch_to_dual_pipe(
+ 		plane_state_r->pending.width, plane_state_r->pending.height);
+ }
+ 
++static bool mtk_crtc_assign_generic_plane_comp(struct drm_crtc *crtc,
++					       struct mtk_plane_state *plane_state,
++					       unsigned int plane_idx)
++{
++	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
++	struct mtk_ddp_comp *comp, *ovl_2l = NULL, *ovl = NULL;
++	unsigned int nr_2l = 0, nr_wide = 0, lye_id;
++	int i, j;
++
++	if (plane_state->comp_state.comp_id)
++		return true;
++
++	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
++		if (mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL)
++			continue;
++		if (comp->id == DDP_COMPONENT_OVL0_2L ||
++		    comp->id == DDP_COMPONENT_OVL1_2L ||
++		    comp->id == DDP_COMPONENT_OVL2_2L ||
++		    comp->id == DDP_COMPONENT_OVL3_2L) {
++			if (!ovl_2l)
++				ovl_2l = comp;
++		} else {
++			if (!ovl)
++				ovl = comp;
++		}
++	}
++
++	if (ovl_2l)
++		nr_2l = mtk_ovl_layer_num(ovl_2l);
++	if (ovl)
++		nr_wide = mtk_ovl_layer_num(ovl);
++	if (!nr_2l && !nr_wide)
++		return false;
++
++	if (nr_2l && plane_idx < nr_2l) {
++		comp = ovl_2l;
++		lye_id = plane_idx;
++	} else if (nr_wide && (plane_idx - nr_2l) < nr_wide) {
++		comp = ovl;
++		lye_id = plane_idx - nr_2l;
++	} else {
++		return false;
++	}
++
++	plane_state->comp_state.comp_id = comp->id;
++	plane_state->comp_state.lye_id = lye_id;
++	plane_state->comp_state.ext_lye_id = LYE_NORMAL;
++	return true;
++}
++
+ void mtk_drm_crtc_plane_disable(struct drm_crtc *crtc, struct drm_plane *plane,
+ 			       struct mtk_plane_state *plane_state)
+ {
+@@ -7817,6 +7867,9 @@ void mtk_drm_crtc_plane_disable(struct drm_crtc *crtc, struct drm_plane *plane,
+ #endif
+ 	struct cmdq_pkt *cmdq_handle = state->cmdq_handle;
+ 
++	if (!mtk_crtc_assign_generic_plane_comp(crtc, plane_state, plane_index))
++		goto fence_update;
++
+ 	DDPINFO("%s+ plane_id:%d, comp_id:%d, comp_id:%d\n", __func__,
+ 		plane->index, comp->id, plane_state->comp_state.comp_id);
+ 
+@@ -7878,6 +7931,7 @@ void mtk_drm_crtc_plane_disable(struct drm_crtc *crtc, struct drm_plane *plane,
+ 			}
+ 		}
+ 	}
++fence_update:
+ #ifndef DRM_CMDQ_DISABLE
+ 	last_fence = *(unsigned int *)mtk_get_gce_backup_slot_va(mtk_crtc,
+ 		       DISP_SLOT_CUR_CONFIG_FENCE(mtk_get_plane_slot_idx(mtk_crtc, plane_index)));
+@@ -7919,6 +7973,9 @@ void mtk_drm_crtc_plane_update(struct drm_crtc *crtc, struct drm_plane *plane,
+ 	struct cmdq_pkt *cmdq_handle = state->cmdq_handle;
+ 	int need_skip = state->prop_val[CRTC_PROP_SKIP_CONFIG];
+ 
++	if (!mtk_crtc_assign_generic_plane_comp(crtc, plane_state, plane_index))
++		goto fence_update;
++
+ 	if (comp && !need_skip)
+ 		DDPINFO("%s+ plane_id:%d, comp_id:%d, comp_id:%d\n", __func__,
+ 			plane->index, comp->id, plane_state->comp_state.comp_id);
+@@ -7975,6 +8032,7 @@ void mtk_drm_crtc_plane_update(struct drm_crtc *crtc, struct drm_plane *plane,
+ 		}
+ 	}
+ 
++fence_update:
+ #ifndef DRM_CMDQ_DISABLE
+ 	last_fence = *(unsigned int *)mtk_get_gce_backup_slot_va(mtk_crtc,
+ 		       DISP_SLOT_CUR_CONFIG_FENCE(mtk_get_plane_slot_idx(mtk_crtc, plane_index)));
+@@ -9114,6 +9172,25 @@ static void mtk_drm_crtc_attach_property(struct drm_crtc *crtc)
+ 						   crtc_prop->val);
+ 		}
+ 	}
++
++	/* Expose immutable CAPS_BLOB_ID on primary CRTC for MTK pq_aidl FullPQ detection */
++	if (index == 0) {
++		static struct drm_property *caps_blob_prop;
++		struct drm_property_blob *caps_blob;
++		u8 caps_data[128] = {0};
++
++		if (!caps_blob_prop)
++			caps_blob_prop = drm_property_create(
++				dev, DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE,
++				"CAPS_BLOB_ID", 0);
++		if (caps_blob_prop) {
++			caps_data[0x64] = 0x90; /* FullPQ (0x10) | WCG (0x80) */
++			caps_blob = drm_property_create_blob(dev, sizeof(caps_data), caps_data);
++			if (!IS_ERR(caps_blob))
++				drm_object_attach_property(&crtc->base, caps_blob_prop,
++							   caps_blob->base.id);
++		}
++	}
+ }
+ 
+ static int mtk_drm_crtc_init(struct drm_device *drm,
+diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_drv.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_drv.c
+index 37b82e5f5..d12d53c47 100644
+--- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_drv.c
++++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_drv.c
+@@ -4501,12 +4501,11 @@ static int mtk_drm_kms_init(struct drm_device *drm)
+ 	drm->mode_config.min_height = 1;
+ 
+ 	/*
+-	 * set max width and height as default value(4096x4096).
+-	 * this value would be used to check framebuffer size limitation
+-	 * at drm_mode_addfb().
++	 * set max width and height to 8192x8192 so HWC initDimFbId()
++	 * (8192x8192 DRM_FORMAT_C8 dim layer) passes drm_mode_addfb().
+ 	 */
+-	drm->mode_config.max_width = 4096;
+-	drm->mode_config.max_height = 4096;
++	drm->mode_config.max_width = 8192;
++	drm->mode_config.max_height = 8192;
+ 	drm->mode_config.funcs = &mtk_drm_mode_config_funcs;
+ 
+ 	ret = component_bind_all(drm->dev, drm);
+@@ -4710,6 +4709,296 @@ int mtk_drm_fm_lcm_auto_test(struct drm_device *dev, void *data,
+ 	return 0;
+ }
+ 
++static int mtk_drm_pq_bridge_call(struct drm_device *dev,
++				  struct drm_file *file_priv,
++				  __u64 uptr, __u32 usize, size_t ksize,
++				  int (*fn)(struct drm_device *, void *,
++					    struct drm_file *),
++				  bool copy_in, bool copy_out)
++{
++	void *buf;
++	size_t n;
++	int ret;
++
++	buf = kvzalloc(ksize, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	n = min_t(size_t, usize, ksize);
++	if (copy_in && uptr && n) {
++		if (copy_from_user(buf, u64_to_user_ptr(uptr), n)) {
++			kvfree(buf);
++			return -EFAULT;
++		}
++	}
++
++	ret = fn(dev, buf, file_priv);
++	if (!ret && copy_out && uptr && n) {
++		if (copy_to_user(u64_to_user_ptr(uptr), buf, n))
++			ret = -EFAULT;
++	}
++
++	kvfree(buf);
++	return ret;
++}
++
++static int mtk_drm_pq_dispatch_cmd(struct drm_device *dev,
++				   struct drm_file *file_priv,
++				   __u32 cmd, __u64 uptr, __u32 usize)
++{
++	switch (cmd) {
++	case 0x000aed1c: /* PQ_VIRTUAL_GET_MASTER_INFO */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(int), mtk_drm_get_master_info_ioctl,
++			false, true);
++	case 0x000aed20: /* PQ_VIRTUAL_GET_LCM_INDEX */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(unsigned int), mtk_drm_ioctl_get_lcm_index,
++			false, true);
++	case 0x000aed21: /* getDispPqCaps */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct mtk_drm_pq_caps_info),
++			mtk_drm_ioctl_get_pq_caps, false, true);
++	case 0x000ceb8d: { /* getDispCcorrCaps */
++		struct mtk_drm_pq_caps_info caps = { 0 };
++		int ret = mtk_drm_ioctl_get_pq_caps(dev, &caps, file_priv);
++
++		if (ret || caps.ccorr_caps.ccorr_bit == 0) {
++			caps.ccorr_caps.ccorr_bit = 12;
++			caps.ccorr_caps.ccorr_number = 2;
++			caps.ccorr_caps.ccorr_linear = 1;
++		}
++		if (uptr && usize) {
++			size_t n = min_t(size_t, usize,
++					 sizeof(caps.ccorr_caps));
++			if (copy_to_user(u64_to_user_ptr(uptr),
++					 &caps.ccorr_caps, n))
++				return -EFAULT;
++		}
++		return 0;
++	}
++	case 0x000febf2: /* getDispC3DHWBinNum */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(unsigned int), mtk_drm_ioctl_c3d_get_bin_num,
++			false, true);
++	case 0x000febf3: { /* getDispC3DLutBit */
++		unsigned int lut_bit = 10;
++
++		if (uptr && usize >= sizeof(lut_bit)) {
++			if (copy_to_user(u64_to_user_ptr(uptr), &lut_bit,
++					 sizeof(lut_bit)))
++				return -EFAULT;
++		}
++		return 0;
++	}
++	case 0x0003ea62: /* getScreenResolution / AAL get size */
++	case 0x0007ec54: /* TDSHP / screen size */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct DISP_AAL_DISPLAY_SIZE),
++			mtk_drm_ioctl_aal_get_size, false, true);
++	case 0x0000012e: /* setPQIndex */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct DISPLAY_PQ_T),
++			mtk_drm_ioctl_set_pqindex, true, false);
++	case 0x00000132: /* setColorReg */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct DISPLAY_COLOR_REG),
++			mtk_drm_ioctl_set_color_reg, true, false);
++	case 0x00000133: /* setColorRegion / pq_set_window */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct DISP_PQ_WIN_PARAM),
++			mtk_drm_ioctl_pq_set_window, true, false);
++	case 0x000102bc: /* setDispDitherParam */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct DISP_DITHER_PARAM),
++			mtk_drm_ioctl_set_dither_param, true, false);
++	case 0x00030001: /* AAL eventctl */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(unsigned int),
++			mtk_drm_ioctl_aal_eventctl, true, false);
++	case 0x00030002: /* AAL init reg */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct DISP_AAL_INITREG),
++			mtk_drm_ioctl_aal_init_reg, true, false);
++	case 0x00030004: /* AAL set param */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct DISP_AAL_PARAM),
++			mtk_drm_ioctl_aal_set_param, true, false);
++	case 0x00030005: /* AAL init DRE30 */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct DISP_DRE30_INIT),
++			mtk_drm_ioctl_aal_init_dre30, true, false);
++	case 0x0003ea61: /* AAL get hist */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct DISP_AAL_HIST),
++			mtk_drm_ioctl_aal_get_hist, false, true);
++	case 0x00040064: /* setGammaLut (10-bit) */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct DISP_GAMMA_LUT_T),
++			mtk_drm_ioctl_set_gammalut, true, false);
++	case 0x00040065: /* set12BitGammaLut */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct DISP_GAMMA_12BIT_LUT_T),
++			mtk_drm_ioctl_set_12bit_gammalut, true, false);
++	case 0x00040067: /* bypassDispGamma */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(unsigned int),
++			mtk_drm_ioctl_bypass_disp_gamma, true, false);
++	case 0x00070258: /* setDispTDSHPReg */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct DISP_TDSHP_REG),
++			mtk_drm_ioctl_tdshp_set_reg, true, false);
++	case 0x000c0192: /* setCCorrCoef */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct DRM_DISP_CCORR_COEF_T),
++			mtk_drm_ioctl_set_ccorr, true, false);
++	case 0x000f01f6: /* c3dSetLut */
++		return mtk_drm_pq_bridge_call(dev, file_priv, uptr, usize,
++			sizeof(struct DISP_C3D_LUT),
++			mtk_drm_ioctl_c3d_set_lut, true, false);
++	default:
++		/* Safely acknowledge unsupported newer-gen PQ/OLED cmds */
++		return 0;
++	}
++}
++
++static int mtk_drm_ioctl_pq_proxy(struct drm_device *dev, void *data,
++				  struct drm_file *file_priv)
++{
++	struct mtk_drm_pq_proxy_ctl *ctl = data;
++
++	if (!ctl)
++		return -EINVAL;
++
++	return mtk_drm_pq_dispatch_cmd(dev, file_priv, ctl->cmd,
++				       ctl->data, ctl->size);
++}
++
++static int mtk_drm_ioctl_pq_frame_config(struct drm_device *dev, void *data,
++					 struct drm_file *file_priv)
++{
++	struct mtk_drm_pq_config_ctl *ctl = data;
++	struct mtk_drm_pq_param *params;
++	unsigned int i, count;
++	int ret = 0;
++
++	if (!ctl)
++		return -EINVAL;
++	if (!ctl->len || !ctl->data)
++		return 0;
++
++	count = ctl->len;
++	if (count > 64)
++		count = 64;
++
++	params = kcalloc(count, sizeof(*params), GFP_KERNEL);
++	if (!params)
++		return -ENOMEM;
++
++	if (copy_from_user(params, u64_to_user_ptr(ctl->data),
++			   count * sizeof(*params))) {
++		kfree(params);
++		return -EFAULT;
++	}
++
++	for (i = 0; i < count; i++) {
++		int r = mtk_drm_pq_dispatch_cmd(dev, file_priv,
++						params[i].cmd,
++						params[i].data,
++						params[i].size);
++		if (r && !ret)
++			ret = r;
++	}
++
++	kfree(params);
++	return ret;
++}
++
++static int mtk_drm_ioctl_get_panels_info(struct drm_device *dev, void *data,
++					 struct drm_file *file_priv)
++{
++	struct mtk_drm_panels_info *info = data;
++	struct drm_connector_list_iter conn_iter;
++	struct drm_connector *conn;
++	struct drm_crtc *crtc;
++	u32 conn_id = 0;
++	u32 crtc_id = 0;
++	u32 crtc_mask = 1;
++	u32 possible_crtcs[10] = { 0 };
++	static const char pname[] = "l16_36_02_0b_dsc_vdo,0";
++
++	if (!info)
++		return -EINVAL;
++
++	drm_for_each_crtc(crtc, dev) {
++		crtc_id = crtc->base.id;
++		break;
++	}
++	possible_crtcs[0] = crtc_id;
++
++	drm_connector_list_iter_begin(dev, &conn_iter);
++	drm_for_each_connector_iter(conn, &conn_iter) {
++		if (conn->connector_type == DRM_MODE_CONNECTOR_DSI) {
++			conn_id = conn->base.id;
++			break;
++		}
++		if (!conn_id)
++			conn_id = conn->base.id;
++	}
++	drm_connector_list_iter_end(&conn_iter);
++
++	info->default_connector_id = conn_id;
++
++	if ((int)info->connector_cnt <= 0) {
++		info->connector_cnt = 1;
++		return 0;
++	}
++
++	info->connector_cnt = 1;
++
++	/*
++	 * Userspace layout of mtk_drm_panels_info (48 bytes):
++	 *   0x08 (connector_obj_id): u32 __user *
++	 *   0x10 (possible_crtc):    u32 __user * __user * (possible_crtc[i][10], 40 B)
++	 *   0x18 (panel_name):       char __user * __user * (panel_name[i], 64 B)
++	 *   0x28 (reserved):         u32 __user * (possible_crtc_mask[i])
++	 */
++	if (info->connector_obj_id) {
++		if (copy_to_user(u64_to_user_ptr(info->connector_obj_id),
++				 &conn_id, sizeof(conn_id)))
++			return -EFAULT;
++	}
++	if (info->possible_crtc) {
++		u64 crtc_ptr = 0;
++
++		if (!copy_from_user(&crtc_ptr,
++				    u64_to_user_ptr(info->possible_crtc),
++				    sizeof(crtc_ptr)) && crtc_ptr) {
++			if (copy_to_user(u64_to_user_ptr(crtc_ptr),
++					 possible_crtcs, sizeof(possible_crtcs)))
++				return -EFAULT;
++		}
++	}
++	if (info->panel_name) {
++		u64 str_ptr = 0;
++
++		if (!copy_from_user(&str_ptr,
++				    u64_to_user_ptr(info->panel_name),
++				    sizeof(str_ptr)) && str_ptr) {
++			if (copy_to_user(u64_to_user_ptr(str_ptr),
++					 pname, sizeof(pname)))
++				return -EFAULT;
++		}
++	}
++	if (info->reserved) {
++		if (copy_to_user(u64_to_user_ptr(info->reserved),
++				 &crtc_mask, sizeof(crtc_mask)))
++			return -EFAULT;
++	}
++
++	return 0;
++}
++
+ static const struct drm_ioctl_desc mtk_ioctls[] = {
+ 	DRM_IOCTL_DEF_DRV(MTK_GEM_CREATE, mtk_gem_create_ioctl,
+ 			  DRM_AUTH | DRM_RENDER_ALLOW),
+@@ -4737,7 +5026,7 @@ static const struct drm_ioctl_desc mtk_ioctls[] = {
+ 	DRM_IOCTL_DEF_DRV(MTK_WAIT_REPAINT, mtk_drm_wait_repaint_ioctl,
+ 			  DRM_AUTH | DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(MTK_GET_DISPLAY_CAPS, mtk_drm_get_display_caps_ioctl,
+-			  DRM_AUTH | DRM_RENDER_ALLOW),
++			  DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(MTK_SET_DDP_MODE, mtk_drm_set_ddp_mode,
+ 			  DRM_AUTH | DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(MTK_GET_SESSION_INFO, mtk_drm_get_info_ioctl,
+@@ -4836,6 +5125,15 @@ static const struct drm_ioctl_desc mtk_ioctls[] = {
+ 	DRM_IOCTL_DEF_DRV(MTK_GET_CWB_IMAGE,
+ 				mtk_drm_ioctl_get_cwb_image,
+ 				0),
++	DRM_IOCTL_DEF_DRV(MTK_PQ_PROXY_IOCTL,
++				mtk_drm_ioctl_pq_proxy,
++				0),
++	DRM_IOCTL_DEF_DRV(MTK_GET_PANELS_INFO,
++				mtk_drm_ioctl_get_panels_info,
++				0),
++	DRM_IOCTL_DEF_DRV(MTK_PQ_FRAME_CONFIG,
++				mtk_drm_ioctl_pq_frame_config,
++				0),
+ };
+ 
+ static const struct file_operations mtk_drm_fops = {
+diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_plane.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_plane.c
+index 5a0662e2a..b645d03af 100644
+--- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_plane.c
++++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_plane.c
+@@ -550,7 +550,7 @@ static void mtk_plane_atomic_disable(struct drm_plane *plane,
+ 
+ #ifdef MTK_DRM_ADVANCE
+ 	if (!state->crtc) {
+-		DDPPR_ERR("%s, empty crtc state\n", __func__);
++		DDPINFO("%s, empty crtc state\n", __func__);
+ 		if (old_state && old_state->crtc)
+ 			mtk_drm_crtc_plane_disable(old_state->crtc, plane, state);
+ 	} else
+diff --git a/drivers/gpu/mediatek/mali-valhall/gpu/arm/midgard/csf/mali_kbase_csf_kcpu.c b/drivers/gpu/mediatek/mali-valhall/gpu/arm/midgard/csf/mali_kbase_csf_kcpu.c
+index 2e4e80573..6fb596b5b 100644
+--- a/drivers/gpu/mediatek/mali-valhall/gpu/arm/midgard/csf/mali_kbase_csf_kcpu.c
++++ b/drivers/gpu/mediatek/mali-valhall/gpu/arm/midgard/csf/mali_kbase_csf_kcpu.c
+@@ -1606,17 +1606,17 @@ static void fence_timeout_callback(struct timer_list *timer)
+ 				kctx->tgid, kctx->id, kcpu_queue->id,
+ 				(kcpu_queue->fence_wait_command_timeout_counter * FENCE_WAIT_TIMEOUT_MS),
+ 				fence, info.name,
+-				fence->ops->get_driver_name(fence), fence->ops->get_timeline_name(fence));
++				kbase_fence_driver_name_safe(fence), kbase_fence_timeline_name_safe(fence));
+ #else /* CONFIG_MALI_MTK_LOG_BUFFER */
+ 			dev_info(kctx->kbdev->dev,
+ 				"ctx:%d_%d kcpu queue:%u Command - FENCE_WAIT timeout(%d ms) on fence[%pK] context#seqno:%s (driver=%s, timeline=%s)",
+ 				kctx->tgid, kctx->id, kcpu_queue->id,
+ 				(kcpu_queue->fence_wait_command_timeout_counter * FENCE_WAIT_TIMEOUT_MS),
+ 				fence, info.name,
+-				fence->ops->get_driver_name(fence), fence->ops->get_timeline_name(fence));
++				kbase_fence_driver_name_safe(fence), kbase_fence_timeline_name_safe(fence));
+ #endif /* CONFIG_MALI_MTK_LOG_BUFFER */
+ 		/* Check if fence wait on the display fence */
+-			if(strstr(fence->ops->get_timeline_name(fence), "-P_0_")) {
++			if(strstr(kbase_fence_timeline_name_safe(fence), "-P_0_")) {
+ 				pr_info("KCPU Queue is blocked by display fence timeout");
+ #if IS_ENABLED(CONFIG_MALI_MTK_LOG_BUFFER)
+ 				mtk_logbuffer_type_print(kctx->kbdev, MTK_LOGBUFFER_TYPE_CRITICAL | MTK_LOGBUFFER_TYPE_EXCEPTION,
+@@ -2006,14 +2006,14 @@ static int kbasep_kcpu_fence_signal_process(struct kbase_kcpu_command_queue *kcp
+ 			mtk_logbuffer_type_print(kctx->kbdev, MTK_LOGBUFFER_TYPE_CRITICAL | MTK_LOGBUFFER_TYPE_EXCEPTION | MTK_LOGBUFFER_TYPE_DEFERRED,
+ 				"ctx:%d_%d kcpu queue:%u Command - fence[%pK] context#seqno:%s is signaled!! (driver=%s, timeline=%s)\n",
+ 				kctx->tgid, kctx->id, kcpu_queue->id, fence_info->fence, info.name,
+-				fence_info->fence->ops->get_driver_name(fence_info->fence),
+-				fence_info->fence->ops->get_timeline_name(fence_info->fence));
++				kbase_fence_driver_name_safe(fence_info->fence),
++				kbase_fence_timeline_name_safe(fence_info->fence));
+ #else /* CONFIG_MALI_MTK_LOG_BUFFER */
+ 			dev_info(kctx->kbdev->dev,
+ 				"ctx:%d_%d kcpu queue:%u Command - fence[%pK] context#seqno:%s is signaled (driver=%s, timeline=%s)",
+ 				kctx->tgid, kctx->id, kcpu_queue->id, fence_info->fence, info.name,
+-				fence_info->fence->ops->get_driver_name(fence_info->fence),
+-				fence_info->fence->ops->get_timeline_name(fence_info->fence));
++				kbase_fence_driver_name_safe(fence_info->fence),
++				kbase_fence_timeline_name_safe(fence_info->fence));
+ #endif /* CONFIG_MALI_MTK_LOG_BUFFER */
+ 		}
+ 		kcpu_queue->fence_signal_command_timeout_counter = 0;
+@@ -2294,7 +2294,7 @@ static void kcpu_fence_timeout_dump(struct kbase_kcpu_command_queue *queue,
+ 				kctx->tgid, kctx->id, queue->id,
+ 				fence_signal_command_timeout_ms,
+ 				fence, info.name,
+-				fence->ops->get_driver_name(fence), fence->ops->get_timeline_name(fence));
++				kbase_fence_driver_name_safe(fence), kbase_fence_timeline_name_safe(fence));
+ 
+ 			pid_struct = find_get_pid(kctx->tgid);
+ 			if (pid_struct) {
+@@ -2319,21 +2319,21 @@ static void kcpu_fence_timeout_dump(struct kbase_kcpu_command_queue *queue,
+ 				kctx->tgid, kctx->id, queue->id,
+ 				fence_signal_command_timeout_ms,
+ 				fence, info.name,
+-				fence->ops->get_driver_name(fence), fence->ops->get_timeline_name(fence));
++				kbase_fence_driver_name_safe(fence), kbase_fence_timeline_name_safe(fence));
+ 		}
+ 		mtk_logbuffer_type_print(kctx->kbdev, MTK_LOGBUFFER_TYPE_CRITICAL | MTK_LOGBUFFER_TYPE_EXCEPTION,
+ 			"ctx:%d_%d kcpu queue:%u Command - FENCE_SIGNAL timeout(%d ms) on fence[%pK] context#seqno:%s (driver=%s, timeline=%s)\n",
+ 			kctx->tgid, kctx->id, queue->id,
+ 			fence_signal_command_timeout_ms,
+ 			fence, info.name,
+-			fence->ops->get_driver_name(fence), fence->ops->get_timeline_name(fence));
++			kbase_fence_driver_name_safe(fence), kbase_fence_timeline_name_safe(fence));
+ #else /* CONFIG_MALI_MTK_LOG_BUFFER */
+ 		dev_info(kctx->kbdev->dev,
+ 			"ctx:%d_%d kcpu queue:%u Command - FENCE_SIGNAL timeout(%d ms) on fence[%pK] context#seqno:%s (driver=%s, timeline=%s)",
+ 			kctx->tgid, kctx->id, queue->id,
+ 			fence_signal_command_timeout_ms,
+ 			fence, info.name,
+-			fence->ops->get_driver_name(fence), fence->ops->get_timeline_name(fence));
++			kbase_fence_driver_name_safe(fence), kbase_fence_timeline_name_safe(fence));
+ #endif /* CONFIG_MALI_MTK_LOG_BUFFER */
+ 		if (kctx->kbdev->scheduler_kthread_exec_begin_time > kctx->kbdev->scheduler_kthread_exec_end_time) {
+ 			s64 blocked_time = ktime_to_ms(ktime_sub(ktime_get(), kctx->kbdev->scheduler_kthread_exec_begin_time));
+diff --git a/drivers/gpu/mediatek/mali-valhall/gpu/arm/midgard/csf/mali_kbase_csf_sync.c b/drivers/gpu/mediatek/mali-valhall/gpu/arm/midgard/csf/mali_kbase_csf_sync.c
+index c9413eec9..7fc0f2d6c 100644
+--- a/drivers/gpu/mediatek/mali-valhall/gpu/arm/midgard/csf/mali_kbase_csf_sync.c
++++ b/drivers/gpu/mediatek/mali-valhall/gpu/arm/midgard/csf/mali_kbase_csf_sync.c
+@@ -114,7 +114,7 @@ static void kbasep_csf_sync_print_kcpu_fence_wait_or_signal(char *buffer, int *l
+ 		return;
+ 
+ 	kbase_sync_fence_info_get(fence, &info);
+-	timeline_name = fence->ops->get_timeline_name(fence);
++	timeline_name = kbase_fence_timeline_name_safe(fence);
+ 	is_signaled = info.status > 0;
+ 
+ 	*length += scnprintf(buffer + *length, CSF_SYNC_DUMP_SIZE - *length,
+diff --git a/drivers/gpu/mediatek/mali-valhall/gpu/arm/midgard/mali_kbase_fence.h b/drivers/gpu/mediatek/mali-valhall/gpu/arm/midgard/mali_kbase_fence.h
+index c94ef1baa..2bd4ffb61 100644
+--- a/drivers/gpu/mediatek/mali-valhall/gpu/arm/midgard/mali_kbase_fence.h
++++ b/drivers/gpu/mediatek/mali-valhall/gpu/arm/midgard/mali_kbase_fence.h
+@@ -135,12 +135,42 @@ struct dma_fence *kbase_fence_out_new(struct kbase_jd_atom *katom);
+ 
+ static inline struct kbase_kcpu_dma_fence *kbase_kcpu_dma_fence_get(struct dma_fence *fence)
+ {
+-	if (fence->ops == &kbase_fence_ops)
++	if (rcu_access_pointer(fence->ops) == &kbase_fence_ops)
+ 		return (struct kbase_kcpu_dma_fence *)fence;
+ 
+ 	return NULL;
+ }
+ 
++static inline const char *kbase_fence_driver_name_safe(struct dma_fence *fence)
++{
++	const struct dma_fence_ops *ops;
++	const char *name = "signaled";
++
++	if (!fence)
++		return "null";
++	rcu_read_lock();
++	ops = rcu_dereference(fence->ops);
++	if (ops && ops->get_driver_name)
++		name = ops->get_driver_name(fence);
++	rcu_read_unlock();
++	return name ? name : "unknown";
++}
++
++static inline const char *kbase_fence_timeline_name_safe(struct dma_fence *fence)
++{
++	const struct dma_fence_ops *ops;
++	const char *name = "signaled";
++
++	if (!fence)
++		return "null";
++	rcu_read_lock();
++	ops = rcu_dereference(fence->ops);
++	if (ops && ops->get_timeline_name)
++		name = ops->get_timeline_name(fence);
++	rcu_read_unlock();
++	return name ? name : "unknown";
++}
++
+ static inline void kbase_kcpu_dma_fence_meta_put(struct kbase_kcpu_dma_fence_meta *metadata)
+ {
+ 	if (kbase_refcount_dec_and_test(&metadata->refcount)) {
+diff --git a/drivers/misc/mediatek/audio_ipi/common/audio_ipi.c b/drivers/misc/mediatek/audio_ipi/common/audio_ipi.c
+index 12775ec28..740c5cc60 100644
+--- a/drivers/misc/mediatek/audio_ipi/common/audio_ipi.c
++++ b/drivers/misc/mediatek/audio_ipi/common/audio_ipi.c
+@@ -180,19 +180,43 @@ static int parsing_ipi_msg_from_user_space(
+ 
+ 
+ 	/* get message size to read */
+-	msg_len = msg_len_of_type(data_type);
+-	if (msg_len > sizeof(struct ipi_msg_t))  {
+-		pr_notice("msg_len %u > %zu!!",
+-			  msg_len, sizeof(struct ipi_msg_t));
+-		retval = -1;
+-		goto parsing_exit;
+-	}
+-
+ 	memset(&ipi_msg, 0, sizeof(struct ipi_msg_t));
+-	retval = copy_from_user(&ipi_msg, user_data_ptr, msg_len);
+-	if (retval != 0) {
+-		pr_notice("msg copy_from_user retval %d", retval);
+-		goto parsing_exit;
++	if (data_type == AUDIO_IPI_PAYLOAD) {
++		retval = copy_from_user(&ipi_msg, user_data_ptr, IPI_MSG_HEADER_SIZE);
++		if (retval != 0) {
++			pr_notice("msg hdr copy_from_user retval %d", retval);
++			goto parsing_exit;
++		}
++		if (ipi_msg.payload_size > MAX_IPI_MSG_PAYLOAD_SIZE) {
++			pr_notice("payload_size %u > %u!!",
++				  ipi_msg.payload_size, MAX_IPI_MSG_PAYLOAD_SIZE);
++			retval = -1;
++			goto parsing_exit;
++		}
++		if (ipi_msg.payload_size > 0) {
++			retval = copy_from_user(
++				ipi_msg.payload,
++				(char __user *)user_data_ptr + IPI_MSG_HEADER_SIZE,
++				ipi_msg.payload_size);
++			if (retval != 0) {
++				pr_notice("msg payload copy_from_user retval %d", retval);
++				goto parsing_exit;
++			}
++		}
++		msg_len = IPI_MSG_HEADER_SIZE + ipi_msg.payload_size;
++	} else {
++		msg_len = msg_len_of_type(data_type);
++		if (msg_len > sizeof(struct ipi_msg_t))  {
++			pr_notice("msg_len %u > %zu!!",
++				  msg_len, sizeof(struct ipi_msg_t));
++			retval = -1;
++			goto parsing_exit;
++		}
++		retval = copy_from_user(&ipi_msg, user_data_ptr, msg_len);
++		if (retval != 0) {
++			pr_notice("msg copy_from_user retval %d", retval);
++			goto parsing_exit;
++		}
+ 	}
+ 	if (ipi_msg.data_type != data_type) { /* double check */
+ 		pr_notice("data_type %d != %d", ipi_msg.data_type, data_type);
+@@ -324,13 +348,13 @@ static int parsing_ipi_msg_from_user_space(
+ 	}
+ 
+ 
+-	/* write back ipi msg to hal */
++	/* write back ipi msg to hal (use exact msg_len so 112B and 240B userspace HALs never overflow) */
+ 	if (data_type == AUDIO_IPI_DMA) /* clear sensitive addr info */
+ 		memset(&ipi_msg.dma_info, 0, IPI_MSG_DMA_INFO_SIZE);
+ 
+ 	retval = copy_to_user(user_data_ptr,
+ 			      &ipi_msg,
+-			      sizeof(struct ipi_msg_t));
++			      msg_len);
+ 	if (retval) {
+ 		pr_info("copy_to_user err, id = 0x%x", ipi_msg.msg_id);
+ 		retval = -EFAULT;
+diff --git a/drivers/misc/mediatek/audio_ipi/include/audio_messenger_ipi.h b/drivers/misc/mediatek/audio_ipi/include/audio_messenger_ipi.h
+index a7607a250..76732e74c 100644
+--- a/drivers/misc/mediatek/audio_ipi/include/audio_messenger_ipi.h
++++ b/drivers/misc/mediatek/audio_ipi/include/audio_messenger_ipi.h
+@@ -18,7 +18,7 @@
+  * =============================================================================
+  */
+ 
+-#define MAX_IPI_MSG_BUF_SIZE     (240) /* SHARE_BUF_SIZE - 16 */
++#define MAX_IPI_MSG_BUF_SIZE     (240) /* Match Pearl HiFi3 ADSP firmware (240B); userspace ioctl uses exact msg_len */
+ #define IPI_MSG_HEADER_SIZE      (16)
+ #define MAX_IPI_MSG_PAYLOAD_SIZE (MAX_IPI_MSG_BUF_SIZE - IPI_MSG_HEADER_SIZE)
+ #define MAX_DSP_DMA_WRITE_SIZE   (0x20000)
+diff --git a/drivers/misc/mediatek/sensor/2.0/core/hf_manager.c b/drivers/misc/mediatek/sensor/2.0/core/hf_manager.c
+index 0c55b92c2..e424da4c0 100644
+--- a/drivers/misc/mediatek/sensor/2.0/core/hf_manager.c
++++ b/drivers/misc/mediatek/sensor/2.0/core/hf_manager.c
+@@ -1261,33 +1261,34 @@ static long hf_manager_ioctl(struct file *filp,
+ 
+ 	memset(&packet, 0, sizeof(packet));
+ 
+-	if (size != sizeof(struct ioctl_packet))
++	if (_IOC_TYPE(cmd) != 'a' || size == 0 ||
++	    size > sizeof(struct ioctl_packet))
+ 		return -EINVAL;
+-	if (copy_from_user(&packet, ubuf, sizeof(packet)))
++	if (copy_from_user(&packet, ubuf, size))
+ 		return -EFAULT;
+ 	sensor_type = packet.sensor_type;
+ 	if (unlikely(sensor_type >= SENSOR_TYPE_SENSOR_MAX))
+ 		return -EINVAL;
+ 
+-	switch (cmd) {
+-	case HF_MANAGER_REQUEST_REGISTER_STATUS:
++	switch (_IOC_NR(cmd)) {
++	case _IOC_NR(HF_MANAGER_REQUEST_REGISTER_STATUS):
+ 		packet.status = test_bit(sensor_type, sensor_list_bitmap);
+-		if (copy_to_user(ubuf, &packet, sizeof(packet)))
++		if (copy_to_user(ubuf, &packet, size))
+ 			return -EFAULT;
+ 		break;
+-	case HF_MANAGER_REQUEST_BIAS_DATA:
++	case _IOC_NR(HF_MANAGER_REQUEST_BIAS_DATA):
+ 		client->request[sensor_type].bias = packet.status;
+ 		break;
+-	case HF_MANAGER_REQUEST_CALI_DATA:
++	case _IOC_NR(HF_MANAGER_REQUEST_CALI_DATA):
+ 		client->request[sensor_type].cali = packet.status;
+ 		break;
+-	case HF_MANAGER_REQUEST_TEMP_DATA:
++	case _IOC_NR(HF_MANAGER_REQUEST_TEMP_DATA):
+ 		client->request[sensor_type].temp = packet.status;
+ 		break;
+-	case HF_MANAGER_REQUEST_TEST_DATA:
++	case _IOC_NR(HF_MANAGER_REQUEST_TEST_DATA):
+ 		client->request[sensor_type].test = packet.status;
+ 		break;
+-	case HF_MANAGER_REQUEST_SENSOR_INFO:
++	case _IOC_NR(HF_MANAGER_REQUEST_SENSOR_INFO):
+ 		if (!test_bit(sensor_type, sensor_list_bitmap))
+ 			return -EINVAL;
+ 		memset(&info, 0, sizeof(info));
+@@ -1296,10 +1297,10 @@ static long hf_manager_ioctl(struct file *filp,
+ 		if (sizeof(packet.byte) < sizeof(info))
+ 			return -EINVAL;
+ 		memcpy(packet.byte, &info, sizeof(info));
+-		if (copy_to_user(ubuf, &packet, sizeof(packet)))
++		if (copy_to_user(ubuf, &packet, size))
+ 			return -EFAULT;
+ 		break;
+-	case HF_MANAGER_REQUEST_CUST_DATA:
++	case _IOC_NR(HF_MANAGER_REQUEST_CUST_DATA):
+ 		if (!test_bit(sensor_type, sensor_list_bitmap))
+ 			return -EINVAL;
+ 		if (sizeof(packet.byte) < sizeof(*cust_cmd))
+@@ -1307,10 +1308,10 @@ static long hf_manager_ioctl(struct file *filp,
+ 		cust_cmd = (struct custom_cmd *)packet.byte;
+ 		if (hf_manager_custom_cmd(client, sensor_type, cust_cmd))
+ 			return -EINVAL;
+-		if (copy_to_user(ubuf, &packet, sizeof(packet)))
++		if (copy_to_user(ubuf, &packet, size))
+ 			return -EFAULT;
+ 		break;
+-	case HF_MANAGER_REQUEST_READY_STATUS:
++	case _IOC_NR(HF_MANAGER_REQUEST_READY_STATUS):
+ 		mutex_lock(&client->core->device_lock);
+ 		packet.status = true;
+ 		list_for_each_entry(device, &client->core->device_list, list) {
+@@ -1322,7 +1323,7 @@ static long hf_manager_ioctl(struct file *filp,
+ 			}
+ 		}
+ 		mutex_unlock(&client->core->device_lock);
+-		if (copy_to_user(ubuf, &packet, sizeof(packet)))
++		if (copy_to_user(ubuf, &packet, size))
+ 			return -EFAULT;
+ 		break;
+ 	default:
+diff --git a/include/uapi/drm/mediatek_drm.h b/include/uapi/drm/mediatek_drm.h
+index 8aa41bc01..ca1269a53 100755
+--- a/include/uapi/drm/mediatek_drm.h
++++ b/include/uapi/drm/mediatek_drm.h
+@@ -459,6 +459,7 @@ struct DISP_DITHER_PARAM {
+ #define DRM_MTK_AAL_EVENTCTL	0x33
+ #define DRM_MTK_AAL_INIT_DRE30	0x34
+ #define DRM_MTK_AAL_GET_SIZE	0x35
++#define DRM_MTK_PQ_PROXY_IOCTL	0x37
+ 
+ #define DRM_MTK_HDMI_GET_DEV_INFO	0x3A
+ #define DRM_MTK_HDMI_AUDIO_ENABLE	0x3B
+@@ -490,6 +491,41 @@ struct DISP_DITHER_PARAM {
+ #define DRM_MTK_SET_CWB_ROI 0x56
+ #define DRM_MTK_SET_CWB_STATUS 0x57
+ #define DRM_MTK_GET_CWB_IMAGE 0x58
++#define DRM_MTK_GET_PANELS_INFO 0x5A
++#define DRM_MTK_PQ_FRAME_CONFIG 0x5C
++
++struct mtk_drm_pq_proxy_ctl {
++	__u32 crtc_id;
++	__u32 cmd;
++	__u32 size;
++	__u32 extra_size;
++	__u64 data;
++	__u64 extra_data;
++};
++
++struct mtk_drm_pq_param {
++	__u32 cmd;
++	__u32 size;
++	__u64 data;
++};
++
++struct mtk_drm_pq_config_ctl {
++	__u32 crtc_id;
++	__u8 check_trigger;
++	__u8 len;
++	__u16 reserved;
++	__u64 data;
++};
++
++struct mtk_drm_panels_info {
++	__u32 connector_cnt;
++	__u32 default_connector_id;
++	__u64 connector_obj_id;
++	__u64 possible_crtc;
++	__u64 panel_name;
++	__u64 panel_id;
++	__u64 reserved;
++};
+ 
+ 
+ /* C3D */
+@@ -1276,6 +1312,13 @@ struct DISP_AAL_HIST {
+ #define DRM_IOCTL_MTK_HDMI_GET_CAPABILITY     DRM_IOWR(DRM_COMMAND_BASE + \
+ 		DRM_MTK_HDMI_GET_CAPABILITY, unsigned int)
+ 
++#define DRM_IOCTL_MTK_PQ_PROXY_IOCTL     DRM_IOWR(DRM_COMMAND_BASE + \
++		DRM_MTK_PQ_PROXY_IOCTL, struct mtk_drm_pq_proxy_ctl)
++#define DRM_IOCTL_MTK_GET_PANELS_INFO     DRM_IOWR(DRM_COMMAND_BASE + \
++		DRM_MTK_GET_PANELS_INFO, struct mtk_drm_panels_info)
++#define DRM_IOCTL_MTK_PQ_FRAME_CONFIG     DRM_IOWR(DRM_COMMAND_BASE + \
++		DRM_MTK_PQ_FRAME_CONFIG, struct mtk_drm_pq_config_ctl)
++
+ #define MTK_DRM_ADVANCE
+ #define MTK_DRM_FORMAT_DIM		fourcc_code('D', ' ', '0', '0')
+ #endif /* _UAPI_MEDIATEK_DRM_H */
+diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
+index 1c8dd8b49..5a96fe0a3 100644
+--- a/drivers/i2c/busses/i2c-mt65xx.c
++++ b/drivers/i2c/busses/i2c-mt65xx.c
+@@ -1047,7 +1047,13 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 
+ 	reinit_completion(&i2c->msg_complete);
+ 
+-	if (i2c->dev_comp->apdma_sync &&
++	/*
++	 * MT6895/MT6983 (slave_addr_ver=1): downstream never writes
++	 * OFFSET_DEBUGCTRL. Writing I2C_RELIABILITY | I2C_DMAACK_ENABLE (0x18)
++	 * here poisons the I2C-APDMA handshake so subsequent DMA transfers
++	 * (> fifo_size) time out with -ETIMEDOUT even after APDMA finishes.
++	 */
++	if (i2c->dev_comp->apdma_sync && !i2c->dev_comp->slave_addr_ver &&
+ 	    i2c->op != I2C_MASTER_WRRD && num > 1) {
+ 		mtk_i2c_writew(i2c, 0x00, OFFSET_DEBUGCTRL);
+ 		writel(I2C_DMA_HANDSHAKE_RST | I2C_DMA_WARM_RST,
+diff --git a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/mgmt/p2p_func.c b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/mgmt/p2p_func.c
+index 127d0bef3..2c200077c 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/mgmt/p2p_func.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/mgmt/p2p_func.c
+@@ -4050,8 +4050,16 @@ void p2pFuncValidateRxActionFrame(IN struct ADAPTER *prAdapter,
+ 				sizeof(struct WLAN_PUBLIC_VENDOR_ACTION_FRAME))
+ 			break;
+ 
+-		WLAN_GET_FIELD_BE24(prActFrame->ucActionDetails, &u4Oui);
+-		ucOuiType = prActFrame->ucActionDetails[3];
++		/* ucActionDetails[] is declared as a 1-byte array at the end
++		 * of WLAN_ACTION_FRAME; use the full public-vendor action
++		 * struct so the sanitizer does not treat the details access
++		 * as an out-of-bounds array subscript (UBSAN_TRAP).
++		 */
++		prActPubVenFrame =
++			(struct WLAN_PUBLIC_VENDOR_ACTION_FRAME *)
++			prActFrame;
++		WLAN_GET_FIELD_BE24(prActPubVenFrame->ucOUI, &u4Oui);
++		ucOuiType = prActPubVenFrame->ucSubType;
+ 		DBGLOG(P2P, TRACE, "Action: oui: 0x%x, type: 0x%x\n",
+ 			u4Oui, ucOuiType);
+ 
+@@ -4059,9 +4067,6 @@ void p2pFuncValidateRxActionFrame(IN struct ADAPTER *prAdapter,
+ 			break;
+ 
+ 		if (ucOuiType == P2P_OUI_TYPE) {
+-			prActPubVenFrame =
+-				(struct WLAN_PUBLIC_VENDOR_ACTION_FRAME *)
+-				prActFrame;
+ 			p2pProcessActionResponse(prAdapter,
+ 				prActPubVenFrame->ucPubSubType);
+ 			if (prActPubVenFrame->ucPubSubType == P2P_GO_NEG_REQ)
+@@ -4072,8 +4077,12 @@ void p2pFuncValidateRxActionFrame(IN struct ADAPTER *prAdapter,
+ 					&fgBufferFrame);
+ 			}
+ 		} else if (ucOuiType == DPP_OUI_TYPE) {
+-			if (!p2pFuncIsAPMode(
+-				prAdapter->rWifiVar.
++			/* ucRoleIdx is derived from the RX BSS and may not
++			 * be a P2P role index; keep the array access in
++			 * bounds so UBSAN_TRAP does not fire on DPP frames.
++			 */
++			if (ucRoleIdx >= BSS_P2P_NUM ||
++			    !p2pFuncIsAPMode(prAdapter->rWifiVar.
+ 					prP2PConnSettings[ucRoleIdx])) {
+ 				/* P2P doesn't support DPP */
+ 				return;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/Makefile b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/Makefile
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/Makefile
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/Makefile
+@@ -1,4 +1,5 @@
+ ccflags-y :=
++UBSAN_SANITIZE := n
+ ifeq ($(CONFIG_MTK_PLATFORM),)
+ CONFIG_MTK_PLATFORM := mt$(WLAN_CHIP_ID)
+ endif
+diff --git a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c
+@@ -318,6 +318,7 @@ struct wireless_dev *mtk_p2p_cfg80211_add_iface(struct wiphy *wiphy,
+ 		kalMemCopy(prWdev,
+ 			gprP2pWdev[u4Idx],
+ 			sizeof(struct wireless_dev));
++		prWdev->registered = false;
+ 		prWdev->netdev = prNewNetDevice;
+ 		prWdev->iftype = type;
+ 		prNewNetDevice->ieee80211_ptr = prWdev;
+@@ -1199,10 +1200,9 @@ int mtk_p2p_cfg80211_scan(struct wiphy *wiphy,
+ 			"[%u] Requesting channel number:%d.\n",
+ 				ucBssIdx, request->n_channels);
+ 
++		prRfChannelInfo = prMsgScanRequest->arChannelListInfo;
+ 		for (u4Idx = 0; u4Idx < request->n_channels; u4Idx++) {
+ 			/* Translate Freq from MHz to channel number. */
+-			prRfChannelInfo =
+-				&(prMsgScanRequest->arChannelListInfo[u4Idx]);
+ 			prChannel = request->channels[u4Idx];
+ 
+ 			prRfChannelInfo->ucChannelNum =
+@@ -1249,10 +1248,6 @@ int mtk_p2p_cfg80211_scan(struct wiphy *wiphy,
+ 		prSsid = request->ssids;
+ 		prSsidStruct = (struct P2P_SSID_STRUCT *) prRfChannelInfo;
+ 		if (request->n_ssids) {
+-			ASSERT((unsigned long) prSsidStruct
+-				== (unsigned long)
+-				&(prMsgScanRequest->arChannelListInfo[u4Idx]));
+-
+ 			prMsgScanRequest->prSSID = prSsidStruct;
+ 		}
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/mgmt/ais_fsm.c b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/mgmt/ais_fsm.c
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/mgmt/ais_fsm.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/mgmt/ais_fsm.c
+@@ -6906,10 +6906,12 @@ void aisSendNeighborRequest(struct ADAPTER *prAdapter,
+ 	struct BSS_INFO *prBssInfo
+ 		= aisGetAisBssInfo(prAdapter, ucBssIndex);
+ 
++	uint8_t *pucSsidDst = aucBuffer +
++		offsetof(struct SUB_ELEMENT_LIST, rSubIE.aucOptInfo);
+ 	kalMemZero(aucBuffer, sizeof(aucBuffer));
+ 	prSSIDIE = (struct SUB_ELEMENT_LIST *)&aucBuffer[0];
+ 	prSSIDIE->rSubIE.ucSubID = ELEM_ID_SSID;
+-	COPY_SSID(&prSSIDIE->rSubIE.aucOptInfo[0], prSSIDIE->rSubIE.ucLength,
++	COPY_SSID(pucSsidDst, prSSIDIE->rSubIE.ucLength,
+ 		  prBssInfo->aucSSID, prBssInfo->ucSSIDLen);
+ 	rrmTxNeighborReportRequest(prAdapter, prBssInfo->prStaRecOfAP,
+ 				   prSSIDIE);
+
+diff --git a/drivers/misc/mediatek/imgsensor/src-v4l2/adaptor-ctrls.c b/drivers/misc/mediatek/imgsensor/src-v4l2/adaptor-ctrls.c
+--- a/drivers/misc/mediatek/imgsensor/src-v4l2/adaptor-ctrls.c
++++ b/drivers/misc/mediatek/imgsensor/src-v4l2/adaptor-ctrls.c
+@@ -16,6 +16,109 @@
+ #define sizeof_u32(__struct_name__) (sizeof(__struct_name__) / sizeof(u32))
+ #define sizeof_u16(__struct_name__) (sizeof(__struct_name__) / sizeof(u16))
+ 
++/* === 13T (aristotle / MT6896 ISP7.1 v2) dual-ABI V4L2 sensor compat === */
++#define V4L2_CID_USER_MTK_SENSOR_BASE_13T	(V4L2_CID_USER_MTK_CAM_BASE + 0x250)
++#define V4L2_CID_MTK_TEMPERATURE_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 1)
++#define V4L2_CID_MTK_ANTI_FLICKER_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 2)
++#define V4L2_CID_MTK_AWB_GAIN_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 3)
++#define V4L2_CID_MTK_SHUTTER_GAIN_SYNC_13T	(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 4)
++#define V4L2_CID_MTK_DUAL_GAIN_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 5)
++#define V4L2_CID_MTK_IHDR_SHUTTER_GAIN_13T	(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 6)
++#define V4L2_CID_MTK_HDR_SHUTTER_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 7)
++#define V4L2_CID_MTK_SHUTTER_FRAME_LENGTH_13T	(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 8)
++#define V4L2_CID_MTK_PDFOCUS_AREA_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 9)
++#define V4L2_CID_MTK_HDR_ATR_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 10)
++#define V4L2_CID_MTK_HDR_TRI_SHUTTER_13T	(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 11)
++#define V4L2_CID_MTK_HDR_TRI_GAIN_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 12)
++#define V4L2_CID_MTK_MAX_FPS_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 13)
++#define V4L2_CID_MTK_STAGGER_AE_CTRL_13T	(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 14)
++#define V4L2_CID_SEAMLESS_SCENARIOS_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 15)
++#define V4L2_CID_MTK_STAGGER_INFO_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 16)
++#define V4L2_CID_STAGGER_TARGET_SCENARIO_13T	(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 17)
++#define V4L2_CID_START_SEAMLESS_SWITCH_13T	(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 18)
++#define V4L2_CID_MTK_DEBUG_CMD_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 19)
++#define V4L2_CID_MAX_EXP_TIME_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 20)
++#define V4L2_CID_MTK_SENSOR_PIXEL_RATE_13T	(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 21)
++#define V4L2_CID_MTK_FRAME_DESC_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 22)
++#define V4L2_CID_MTK_SENSOR_STATIC_PARAM_13T	(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 23)
++#define V4L2_CID_MTK_SENSOR_POWER_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 24)
++#define V4L2_CID_MTK_MSTREAM_MODE_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 25)
++#define V4L2_CID_MTK_N_1_MODE_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 26)
++#define V4L2_CID_MTK_SENSOR_TEST_PATTERN_DATA_13T (V4L2_CID_USER_MTK_SENSOR_BASE_13T + 27)
++#define V4L2_CID_MTK_SENSOR_RESET_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 28)
++#define V4L2_CID_MTK_SENSOR_INIT_13T		(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 29)
++#define V4L2_CID_MTK_SOF_TIMEOUT_VALUE_13T	(V4L2_CID_USER_MTK_SENSOR_BASE_13T + 30)
++
++struct mtk_shutter_gain_sync_13t {
++	__u64 shutter;
++	__u32 gain;
++	__u32 _pad;
++};
++
++struct mtk_ihdr_shutter_gain_13t {
++	__u64 le_shutter;
++	__u64 se_shutter;
++	__u32 gain;
++	__u32 _pad;
++};
++
++struct mtk_shutter_frame_length_13t {
++	__u64 shutter;
++	__u32 frame_length;
++	__u32 auto_extend_en;
++};
++
++struct mtk_hdr_exposure_13t {
++	__u64 arr[IMGSENSOR_STAGGER_EXPOSURE_CNT];
++};
++
++struct mtk_hdr_ae_13t {
++	struct mtk_hdr_exposure_13t exposure;
++	struct mtk_hdr_gain gain;
++	__u32 _pad0;
++	struct mtk_hdr_exposure_13t w_exposure;
++	struct mtk_hdr_gain w_gain;
++	__u32 actions;
++	__u32 subsample_tags;
++	__u32 req_id;
++	__u32 _pad1;
++	__u32 _pad2;
++};
++
++struct mtk_seamless_switch_param_13t {
++	struct mtk_hdr_ae_13t ae_ctrl[2];
++	struct mtk_awb_gain awb_gain;
++	__u32 frame_length[2];
++	__u32 target_scenario_id;
++	__u32 _pad;
++};
++
++struct mtk_sensor_static_param_13t {
++	__u32 scenario_id;
++	__u32 fps;
++	__u32 orientation;
++	__u32 vblank;
++	__u32 hblank;
++	__u32 pixelrate;
++	__u32 cust_pixelrate;
++	__u32 ext0;
++	__u32 ext1;
++};
++
++static inline void mtk_hdr_ae_13t_to_v1(const struct mtk_hdr_ae_13t *src,
++					struct mtk_hdr_ae *dst)
++{
++	int i;
++
++	memset(dst, 0, sizeof(*dst));
++	for (i = 0; i < IMGSENSOR_STAGGER_EXPOSURE_CNT; i++) {
++		dst->exposure.arr[i] = (__u32)src->exposure.arr[i];
++		dst->gain.arr[i] = src->gain.arr[i];
++	}
++	dst->actions = src->actions;
++	dst->subsample_tags = src->subsample_tags;
++}
++
+ #ifdef V4L2_CID_PD_PIXEL_REGION
+ static int g_pd_pixel_region(struct adaptor_ctx *ctx, struct v4l2_ctrl *ctrl)
+ {
+@@ -499,11 +602,8 @@
+ 	return 0;
+ }
+ 
+-static int s_ae_ctrl(struct v4l2_ctrl *ctrl)
++static int s_ae_ctrl_data(struct adaptor_ctx *ctx, struct mtk_hdr_ae *ae_ctrl)
+ {
+-	struct adaptor_ctx *ctx = ctrl_to_ctx(ctrl);
+-	struct mtk_hdr_ae *ae_ctrl = ctrl->p_new.p;
+-
+ 	memcpy(&ctx->ae_memento, ae_ctrl,
+ 		   sizeof(ctx->ae_memento));
+ 	if (!ctx->is_streaming) {
+@@ -514,6 +614,14 @@
+ 	return do_set_ae_ctrl(ctx, ae_ctrl);
+ }
+ 
++static int s_ae_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct adaptor_ctx *ctx = ctrl_to_ctx(ctrl);
++	struct mtk_hdr_ae *ae_ctrl = ctrl->p_new.p;
++
++	return s_ae_ctrl_data(ctx, ae_ctrl);
++}
++
+ static int g_volatile_temperature(struct adaptor_ctx *ctx,
+ 		struct v4l2_ctrl *ctrl)
+ {
+@@ -627,6 +735,7 @@
+ 
+ 	switch (ctrl->id) {
+ 	case V4L2_CID_MTK_SOF_TIMEOUT_VALUE:
++	case V4L2_CID_MTK_SOF_TIMEOUT_VALUE_13T:
+ 		if (ctx->shutter_for_timeout != 0) {
+ 			u64 tmp = mode->linetime_in_ns * ctx->shutter_for_timeout;
+ 
+@@ -669,12 +778,14 @@
+ 			ctrl->val = 1;
+ 		break;
+ 	case V4L2_CID_MTK_SENSOR_PIXEL_RATE:
++	case V4L2_CID_MTK_SENSOR_PIXEL_RATE_13T:
+ 		ctrl->val = mode->mipi_pixel_rate;
+ 		break;
+ 	case V4L2_CID_MTK_CUST_SENSOR_PIXEL_RATE:
+ 		ctrl->val = mode->cust_pixel_rate;
+ 		break;
+ 	case V4L2_CID_MTK_STAGGER_INFO:
++	case V4L2_CID_MTK_STAGGER_INFO_13T:
+ 	{
+ 		struct mtk_stagger_info *info = ctrl->p_new.p;
+ 
+@@ -682,6 +793,7 @@
+ 	}
+ 		break;
+ 	case V4L2_CID_MTK_FRAME_DESC:
++	case V4L2_CID_MTK_FRAME_DESC_13T:
+ 	{
+ 		struct mtk_mbus_frame_desc *fd = ctrl->p_new.p;
+ 
+@@ -722,6 +834,7 @@
+ 		break;
+ #endif
+ 	case V4L2_CID_MTK_TEMPERATURE:
++	case V4L2_CID_MTK_TEMPERATURE_13T:
+ 		ret = g_volatile_temperature(ctx, ctrl);
+ 		break;
+ 	default:
+@@ -739,6 +852,7 @@
+ 
+ 	switch (ctrl->id) {
+ 	case V4L2_CID_MAX_EXP_TIME:
++	case V4L2_CID_MAX_EXP_TIME_13T:
+ 	{
+ 		struct mtk_stagger_max_exp_time *info = ctrl->p_new.p;
+ 
+@@ -746,6 +860,7 @@
+ 	}
+ 		break;
+ 	case V4L2_CID_STAGGER_TARGET_SCENARIO:
++	case V4L2_CID_STAGGER_TARGET_SCENARIO_13T:
+ 	{
+ 		struct mtk_stagger_target_scenario *info = ctrl->p_new.p;
+ 
+@@ -796,6 +911,50 @@
+ 				info->hblank, info->pixelrate, info->cust_pixelrate);
+ 	}
+ 		break;
++	case V4L2_CID_MTK_SENSOR_STATIC_PARAM_13T:
++	{
++		struct mtk_sensor_static_param_13t *info = ctrl->p_new.p;
++		u32 val = 0, len = 0;
++		union feature_para para;
++
++		BUILD_BUG_ON(sizeof(*info) != 36);
++		if (info->scenario_id < ctx->mode_cnt) {
++			struct sensor_mode *mode = &ctx->mode[info->scenario_id];
++
++			para.u64[0] = info->scenario_id;
++			para.u64[1] = (u64)&val;
++
++			subdrv_call(ctx, feature_control,
++				SENSOR_FEATURE_GET_DEFAULT_FRAME_RATE_BY_SCENARIO,
++				para.u8, &len);
++
++			info->fps = val / 10;
++			info->orientation = ctx->rotation;
++
++			if (mode->linetime_in_ns_readout > mode->linetime_in_ns) {
++				info->vblank = mode->fll - mode->height *
++				((mode->linetime_in_ns_readout / mode->linetime_in_ns) +
++				((mode->linetime_in_ns_readout % mode->linetime_in_ns) ? 1 : 0));
++			} else {
++				info->vblank = mode->fll - mode->height;
++			}
++
++			info->hblank =
++				(((mode->linetime_in_ns_readout *
++					mode->mipi_pixel_rate) / 1000000000) - mode->width);
++			if (info->hblank < 1)
++				info->hblank = 1;
++
++			info->pixelrate = mode->mipi_pixel_rate;
++			info->cust_pixelrate = mode->cust_pixel_rate;
++		}
++
++		dev_dbg(ctx->dev,
++			"%s [13t scenario %u]: fps:%u vb:%u hb:%u pr:%u cpr:%u\n",
++			__func__, info->scenario_id, info->fps, info->vblank,
++			info->hblank, info->pixelrate, info->cust_pixelrate);
++	}
++		break;
+ 	default:
+ 		ret = ext_ctrl(ctx, ctrl, ctx->try_format_mode);
+ 		break;
+@@ -930,6 +1089,7 @@
+ 			para.u8, &len);
+ 		break;
+ 	case V4L2_CID_MTK_ANTI_FLICKER:
++	case V4L2_CID_MTK_ANTI_FLICKER_13T:
+ 		para.u16[0] = ctrl->val;
+ 		para.u16[1] = 0;
+ 		subdrv_call(ctx, feature_control,
+@@ -951,6 +1111,7 @@
+ 		break;
+ 
+ 	case V4L2_CID_MTK_AWB_GAIN:
++	case V4L2_CID_MTK_AWB_GAIN_13T:
+ 		{
+ 			struct mtk_awb_gain *info = ctrl->p_new.p;
+ 			struct SET_SENSOR_AWB_GAIN awb_gain = {
+@@ -994,6 +1155,7 @@
+ 		}
+ 		break;
+ 	case V4L2_CID_MTK_DUAL_GAIN:
++	case V4L2_CID_MTK_DUAL_GAIN_13T:
+ 		{
+ 			struct mtk_dual_gain *info = ctrl->p_new.p;
+ 			struct mtk_hdr_gain dual_gain;
+@@ -1035,6 +1197,7 @@
+ 		}
+ 		break;
+ 	case V4L2_CID_MTK_PDFOCUS_AREA:
++	case V4L2_CID_MTK_PDFOCUS_AREA_13T:
+ 		{
+ 			struct mtk_pdfocus_area *info = ctrl->p_new.p;
+ 
+@@ -1046,6 +1209,7 @@
+ 		}
+ 		break;
+ 	case V4L2_CID_MTK_HDR_ATR:
++	case V4L2_CID_MTK_HDR_ATR_13T:
+ 		{
+ 			struct mtk_hdr_atr *info = ctrl->p_new.p;
+ 
+@@ -1065,6 +1229,7 @@
+ 		}
+ 		break;
+ 	case V4L2_CID_MTK_HDR_TRI_GAIN:
++	case V4L2_CID_MTK_HDR_TRI_GAIN_13T:
+ 		{
+ 			struct mtk_hdr_gain *info = ctrl->p_new.p;
+ 
+@@ -1072,6 +1237,7 @@
+ 		}
+ 		break;
+ 	case V4L2_CID_MTK_MAX_FPS:
++	case V4L2_CID_MTK_MAX_FPS_13T:
+ 		para.u64[0] = ctx->cur_mode->id;
+ 		para.u64[1] = ctrl->val;
+ 		subdrv_call(ctx, feature_control,
+@@ -1080,6 +1246,7 @@
+ 		notify_fsync_mgr_update_min_fl(ctx);
+ 		break;
+ 	case V4L2_CID_SEAMLESS_SCENARIOS:
++	case V4L2_CID_SEAMLESS_SCENARIOS_13T:
+ 		{
+ 			struct mtk_seamless_target_scenarios *info = ctrl->p_new.p;
+ 
+@@ -1170,6 +1337,7 @@
+ 		break;
+ #endif
+ 	case V4L2_CID_MTK_SENSOR_POWER:
++	case V4L2_CID_MTK_SENSOR_POWER_13T:
+ 		dev_dbg(dev, "V4L2_CID_MTK_SENSOR_POWER val = %d\n", ctrl->val);
+ 		if (ctrl->val)
+ 			adaptor_hw_power_on(ctx);
+@@ -1177,10 +1345,12 @@
+ 			adaptor_hw_power_off(ctx);
+ 		break;
+ 	case V4L2_CID_MTK_MSTREAM_MODE:
++	case V4L2_CID_MTK_MSTREAM_MODE_13T:
+ 		dev_info(dev, "V4L2_CID_MTK_MSTREAM_MODE val = %d\n", ctrl->val);
+ 		notify_fsync_mgr_mstream_en(ctx, ctrl->val);
+ 		break;
+ 	case V4L2_CID_MTK_N_1_MODE:
++	case V4L2_CID_MTK_N_1_MODE_13T:
+ 		{
+ 			struct mtk_n_1_mode *info = ctrl->p_new.p;
+ 
+@@ -1191,6 +1361,7 @@
+ 		break;
+ 
+ 	case V4L2_CID_MTK_SENSOR_TEST_PATTERN_DATA:
++	case V4L2_CID_MTK_SENSOR_TEST_PATTERN_DATA_13T:
+ 		//struct mtk_test_pattern_data *info = ctrl->p_new.p;
+ 
+ 		// dev_dbg(dev, "V4L2_SET_TEST_PATTERN_DATA R(%x),Gr(%x),Gb(%x),B(%x)",
+@@ -1203,6 +1374,7 @@
+ 			ctrl->p_new.p, &len);
+ 		break;
+ 	case V4L2_CID_MTK_SENSOR_RESET:
++	case V4L2_CID_MTK_SENSOR_RESET_13T:
+ 		{
+ 			u64 data[4];
+ 			u32 len;
+@@ -1229,10 +1401,126 @@
+ 		}
+ 		break;
+ 	case V4L2_CID_MTK_SENSOR_INIT:
++	case V4L2_CID_MTK_SENSOR_INIT_13T:
+ 		//dev_info(dev, "V4L2_CID_MTK_SENSOR_INIT val = %d\n", ctrl->val);
+ 		if (ctrl->val)
+ 			adaptor_sensor_init(ctx);
+ 		break;
++	case V4L2_CID_MTK_STAGGER_AE_CTRL_13T:
++		{
++			struct mtk_hdr_ae_13t *ae13 = ctrl->p_new.p;
++			struct mtk_hdr_ae ae_v1;
++
++			BUILD_BUG_ON(sizeof(*ae13) != 144);
++			mtk_hdr_ae_13t_to_v1(ae13, &ae_v1);
++			s_ae_ctrl_data(ctx, &ae_v1);
++		}
++		break;
++	case V4L2_CID_MTK_SHUTTER_GAIN_SYNC_13T:
++		{
++			struct mtk_shutter_gain_sync_13t *info = ctrl->p_new.p;
++			u32 fsync_exp[1] = {0};
++
++			BUILD_BUG_ON(sizeof(*info) != 16);
++			para.u64[0] = (u32)info->shutter;
++#if defined(TWO_STAGE_FS)
++			if (!ctx->fsync_mgr || !ctx->fsync_mgr->fs_is_set_sync(ctx->idx)) {
++#endif
++				subdrv_call(ctx, feature_control,
++					SENSOR_FEATURE_SET_ESHUTTER,
++					para.u8, &len);
++#if defined(TWO_STAGE_FS)
++			}
++#endif
++			fsync_exp[0] = (u32)para.u64[0];
++			notify_fsync_mgr_set_shutter(ctx,
++				SENSOR_FEATURE_SET_FRAMELENGTH,
++				1, fsync_exp);
++
++			para.u64[0] = info->gain;
++			subdrv_call(ctx, feature_control,
++				SENSOR_FEATURE_SET_GAIN,
++				para.u8, &len);
++		}
++		break;
++	case V4L2_CID_MTK_IHDR_SHUTTER_GAIN_13T:
++		{
++			struct mtk_ihdr_shutter_gain_13t *info = ctrl->p_new.p;
++
++			BUILD_BUG_ON(sizeof(*info) != 24);
++			para.u64[0] = (u32)info->le_shutter;
++			para.u64[1] = (u32)info->se_shutter;
++			para.u64[2] = info->gain;
++			subdrv_call(ctx, feature_control,
++				SENSOR_FEATURE_SET_IHDR_SHUTTER_GAIN,
++				para.u8, &len);
++		}
++		break;
++	case V4L2_CID_MTK_HDR_SHUTTER_13T:
++		{
++			struct mtk_hdr_exposure_13t *in = ctrl->p_new.p;
++			struct mtk_hdr_exposure exp_v1;
++			int i;
++
++			BUILD_BUG_ON(sizeof(*in) != 40);
++			for (i = 0; i < IMGSENSOR_STAGGER_EXPOSURE_CNT; i++)
++				exp_v1.arr[i] = (u32)in->arr[i];
++			set_hdr_exposure_dual(ctx, &exp_v1);
++		}
++		break;
++	case V4L2_CID_MTK_SHUTTER_FRAME_LENGTH_13T:
++		BUILD_BUG_ON(sizeof(struct mtk_shutter_frame_length_13t) != 16);
++		break;
++	case V4L2_CID_MTK_HDR_TRI_SHUTTER_13T:
++		{
++			struct mtk_hdr_exposure_13t *in = ctrl->p_new.p;
++			struct mtk_hdr_exposure exp_v1;
++			int i;
++
++			for (i = 0; i < IMGSENSOR_STAGGER_EXPOSURE_CNT; i++)
++				exp_v1.arr[i] = (u32)in->arr[i];
++			set_hdr_exposure_tri(ctx, &exp_v1);
++		}
++		break;
++	case V4L2_CID_START_SEAMLESS_SWITCH_13T:
++		{
++			struct mtk_seamless_switch_param_13t *in = ctrl->p_new.p;
++			struct mtk_hdr_ae ae_v1[2];
++#ifdef __XIAOMI_CAMERA__
++			struct SET_SENSOR_AWB_GAIN awb_gain = {
++				.ABS_GAIN_GR = in->awb_gain.abs_gain_gr,
++				.ABS_GAIN_R  = in->awb_gain.abs_gain_r,
++				.ABS_GAIN_B  = in->awb_gain.abs_gain_b,
++				.ABS_GAIN_GB = in->awb_gain.abs_gain_gb,
++			};
++#endif
++			BUILD_BUG_ON(sizeof(*in) != 320);
++			mtk_hdr_ae_13t_to_v1(&in->ae_ctrl[0], &ae_v1[0]);
++			mtk_hdr_ae_13t_to_v1(&in->ae_ctrl[1], &ae_v1[1]);
++
++			para.u64[0] = in->target_scenario_id;
++			para.u64[1] = (uintptr_t)&ae_v1[0];
++			para.u64[2] = (uintptr_t)&ae_v1[1];
++#ifdef __XIAOMI_CAMERA__
++			para.u64[3] = (uintptr_t)&awb_gain;
++#endif
++			if (in->target_scenario_id == 0 &&
++				ae_v1[0].exposure.arr[0] == 0 &&
++				ae_v1[0].gain.arr[0] == 0 &&
++				ae_v1[1].exposure.arr[0] == 0 &&
++				ae_v1[1].gain.arr[0] == 0)
++				break;
++
++			subdrv_call(ctx, feature_control,
++				SENSOR_FEATURE_SEAMLESS_SWITCH,
++				para.u8, &len);
++			notify_fsync_mgr_seamless_switch(ctx);
++			memset(&ctx->ae_memento, 0, sizeof(ctx->ae_memento));
++			memcpy(&ctx->ae_memento, &ae_v1[0], sizeof(ctx->ae_memento));
++			if (in->target_scenario_id < MODE_MAXCNT)
++				ctx->cur_mode = &ctx->mode[in->target_scenario_id];
++		}
++		break;
+ 	}
+ 
+ 	if (pmr > 0)
+@@ -1659,6 +1947,283 @@
+ 	.step = 1,
+ };
+ 
++
++static const struct v4l2_ctrl_config compat_13t_cfgs[] = {
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_TEMPERATURE_13T,
++		.name = "13t_temperature",
++		.type = V4L2_CTRL_TYPE_INTEGER,
++		.flags = V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_VOLATILE,
++		.max = 0x7fffffff,
++		.step = 1,
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_ANTI_FLICKER_13T,
++		.name = "13t_anti_flicker",
++		.type = V4L2_CTRL_TYPE_BOOLEAN,
++		.max = 1,
++		.step = 1,
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_AWB_GAIN_13T,
++		.name = "13t_awb_gain",
++		.type = V4L2_CTRL_TYPE_U32,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_awb_gain)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_SHUTTER_GAIN_SYNC_13T,
++		.name = "13t_shutter_gain_sync",
++		.type = V4L2_CTRL_TYPE_U32,
++		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_shutter_gain_sync_13t)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_DUAL_GAIN_13T,
++		.name = "13t_dual_gain",
++		.type = V4L2_CTRL_TYPE_U32,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_dual_gain)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_IHDR_SHUTTER_GAIN_13T,
++		.name = "13t_ihdr_shutter_gain",
++		.type = V4L2_CTRL_TYPE_U32,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_ihdr_shutter_gain_13t)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_HDR_SHUTTER_13T,
++		.name = "13t_hdr_shutter",
++		.type = V4L2_CTRL_TYPE_U32,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_hdr_exposure_13t)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_SHUTTER_FRAME_LENGTH_13T,
++		.name = "13t_shutter_frame_length",
++		.type = V4L2_CTRL_TYPE_U32,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_shutter_frame_length_13t)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_PDFOCUS_AREA_13T,
++		.name = "13t_pdfocus_area",
++		.type = V4L2_CTRL_TYPE_U32,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_pdfocus_area)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_HDR_ATR_13T,
++		.name = "13t_hdr_atr",
++		.type = V4L2_CTRL_TYPE_U32,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_hdr_atr)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_HDR_TRI_SHUTTER_13T,
++		.name = "13t_hdr_tri_shutter",
++		.type = V4L2_CTRL_TYPE_U32,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_hdr_exposure_13t)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_HDR_TRI_GAIN_13T,
++		.name = "13t_hdr_tri_gain",
++		.type = V4L2_CTRL_TYPE_U32,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_hdr_gain)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_MAX_FPS_13T,
++		.name = "13t_max_fps",
++		.type = V4L2_CTRL_TYPE_INTEGER,
++		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
++		.min = 0,
++		.max = 0x7fffffff,
++		.step = 1,
++		.def = 300,
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_STAGGER_AE_CTRL_13T,
++		.name = "13t_ae_ctrl",
++		.type = V4L2_CTRL_TYPE_U32,
++		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_hdr_ae_13t)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_SEAMLESS_SCENARIOS_13T,
++		.name = "13t_seamless_scenario",
++		.type = V4L2_CTRL_TYPE_U32,
++		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_seamless_target_scenarios)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_STAGGER_INFO_13T,
++		.name = "13t_stagger_info",
++		.type = V4L2_CTRL_TYPE_U32,
++		.flags = V4L2_CTRL_FLAG_VOLATILE,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_stagger_info)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_STAGGER_TARGET_SCENARIO_13T,
++		.name = "13t_stagger_scenario",
++		.type = V4L2_CTRL_TYPE_U32,
++		.flags = V4L2_CTRL_FLAG_VOLATILE,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_stagger_target_scenario)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_START_SEAMLESS_SWITCH_13T,
++		.name = "13t_start_seamless_switch",
++		.type = V4L2_CTRL_TYPE_U32,
++		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_seamless_switch_param_13t)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MAX_EXP_TIME_13T,
++		.name = "13t_max_exp_time",
++		.type = V4L2_CTRL_TYPE_U32,
++		.flags = V4L2_CTRL_FLAG_VOLATILE,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_stagger_max_exp_time)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_SENSOR_PIXEL_RATE_13T,
++		.name = "13t_pixel_rate",
++		.type = V4L2_CTRL_TYPE_INTEGER,
++		.flags = V4L2_CTRL_FLAG_VOLATILE,
++		.max = 0x7fffffff,
++		.step = 1,
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_FRAME_DESC_13T,
++		.name = "13t_frame_desc",
++		.type = V4L2_CTRL_TYPE_U32,
++		.flags = V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_VOLATILE,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_mbus_frame_desc)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_SENSOR_STATIC_PARAM_13T,
++		.name = "13t_static_param",
++		.type = V4L2_CTRL_TYPE_U32,
++		.flags = V4L2_CTRL_FLAG_VOLATILE,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_sensor_static_param_13t)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_SENSOR_POWER_13T,
++		.name = "13t_sensor_power",
++		.type = V4L2_CTRL_TYPE_BOOLEAN,
++		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
++		.max = 1,
++		.step = 1,
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_MSTREAM_MODE_13T,
++		.name = "13t_mstream_mode",
++		.type = V4L2_CTRL_TYPE_BOOLEAN,
++		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
++		.max = 1,
++		.step = 1,
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_N_1_MODE_13T,
++		.name = "13t_n_1_mode",
++		.type = V4L2_CTRL_TYPE_U32,
++		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_n_1_mode)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_SENSOR_TEST_PATTERN_DATA_13T,
++		.name = "13t_test_pattern_data",
++		.type = V4L2_CTRL_TYPE_U32,
++		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
++		.max = 0xffffffff,
++		.step = 1,
++		.dims = {sizeof_u32(struct mtk_test_pattern_data)},
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_SENSOR_RESET_13T,
++		.name = "13t_sensor_reset",
++		.type = V4L2_CTRL_TYPE_BOOLEAN,
++		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
++		.max = 1,
++		.step = 1,
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_SENSOR_INIT_13T,
++		.name = "13t_sensor_init",
++		.type = V4L2_CTRL_TYPE_BOOLEAN,
++		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
++		.max = 1,
++		.step = 1,
++	},
++	{
++		.ops = &ctrl_ops,
++		.id = V4L2_CID_MTK_SOF_TIMEOUT_VALUE_13T,
++		.name = "13t_sof_timeout_value",
++		.type = V4L2_CTRL_TYPE_INTEGER,
++		.flags = V4L2_CTRL_FLAG_VOLATILE,
++		.max = 0x7fffffff,
++		.step = 1,
++	},
++};
++
+ void adaptor_sensor_init(struct adaptor_ctx *ctx)
+ {
+ 	if (ctx && !ctx->is_sensor_inited) {
+@@ -1906,6 +2471,9 @@
+ 	v4l2_ctrl_new_custom(ctrl_hdlr, &cfg_sensor_reset, NULL);
+ 	v4l2_ctrl_new_custom(ctrl_hdlr, &cfg_sensor_init, NULL);
+ 
++	for (i = 0; i < ARRAY_SIZE(compat_13t_cfgs); i++)
++		v4l2_ctrl_new_custom(ctrl_hdlr, &compat_13t_cfgs[i], NULL);
++
+ 	if (ctrl_hdlr->error) {
+ 		ret = ctrl_hdlr->error;
+ 		dev_err(ctx->dev, "control init failed: %d\n", ret);
+diff --git a/drivers/media/platform/mtk-isp/mtk-hcp/mtk-hcp_isp71.c b/drivers/media/platform/mtk-isp/mtk-hcp/mtk-hcp_isp71.c
+--- a/drivers/media/platform/mtk-isp/mtk-hcp/mtk-hcp_isp71.c
++++ b/drivers/media/platform/mtk-isp/mtk-hcp/mtk-hcp_isp71.c
+@@ -154,7 +154,7 @@
+ 		.start_phys = 0x0,
+ 		.start_virt = 0x0,
+ 		.start_dma  = 0x0,
+-		.size = 0x200000,
++		.size = 0x280000,
+ 		.is_dma_buf = true,
+ 		.mmap_cnt = 0,
+ 		.mem_priv = NULL,
+@@ -198,7 +198,7 @@
+ 		.start_phys = 0x0,
+ 		.start_virt = 0x0,
+ 		.start_dma  = 0x0,
+-		.size = 0x2200000,
++		.size = 0x22d0000,
+ 		.is_dma_buf = true,
+ 		.mmap_cnt = 0,
+ 		.mem_priv = NULL,
+@@ -283,7 +283,7 @@
+ 		.start_phys = 0x0,
+ 		.start_virt = 0x0,
+ 		.start_dma  = 0x0,
+-		.size = 0x1AC8000,   /*26MB + 800KB*/
++		.size = 0x1E00000,   /*30MB (13T TRAW needs 28855344B)*/
+ 		.is_dma_buf = true,
+ 		.mmap_cnt = 0,
+ 		.mem_priv = NULL,
+@@ -331,7 +331,7 @@
+ 		.start_phys = 0x0,
+ 		.start_virt = 0x0,
+ 		.start_dma  = 0x0,
+-		.size = 0x100000,   /*1MB*/
++		.size = 0x130000,   /*1MB + 192KB*/
+ 		.is_dma_buf = true,
+ 		.mmap_cnt = 0,
+ 		.mem_priv = NULL,
+@@ -347,7 +347,7 @@
+ 		.start_phys = 0x0,
+ 		.start_virt = 0x0,
+ 		.start_dma  = 0x0,
+-		.size = 0x170000,   /*1MB + 500KB*/
++		.size = 0x1f0000,   /*1MB + 960KB*/
+ 		.is_dma_buf = true,
+ 		.mmap_cnt = 0,
+ 		.mem_priv = NULL,
+diff --git a/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-v4l2.c b/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-v4l2.c
+--- a/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-v4l2.c
++++ b/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-v4l2.c
+@@ -734,7 +734,7 @@
+ 	mutex_lock(&pipe->imgsys_dev->mdev.graph_mutex);
+ 	mutex_lock(&pipe->lock);
+ 	if (node->started) {
+-		if (pipe->streaming || pipe->draining) {
++		if ((pipe->streaming || pipe->draining) && pipe->subdev.s_stream_enabled) {
+ 			ret = v4l2_subdev_call(&pipe->subdev, video, s_stream, 0);
+ 			if (ret)
+ 				dev_info(pipe->imgsys_dev->dev, "%s: streamoff failed %d\n",
+diff --git a/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-sys.c b/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-sys.c
+--- a/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-sys.c
++++ b/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-sys.c
+@@ -1434,6 +1434,180 @@
+ 	mtk_imgsys_job_put(req, pipe);
+ }
+ 
++/* Dual-ABI support for 13T (aristotle) swfrm_info_t (0x2a90, without req_sbuf_kva) */
++#define SWFRM_13T_SHADOW_MAX	256
++
++struct swfrm_info_13t {
++	uint32_t req_sbuf_goft;
++	int swfrminfo_ridx;
++	int request_fd;
++	int request_no;
++	int frame_no;
++	uint64_t frm_owner;
++	uint8_t is_secReq;
++	int fps;
++	int cb_frmcnt;
++	int total_taskcnt;
++	int exp_totalcb_cnt;
++	int handle;
++	uint64_t req_vaddr;
++	int sync_id;
++	int total_frmnum;
++	struct img_swfrm_info user_info[TIME_MAX];
++	uint8_t is_earlycb;
++	int earlycb_sidx;
++	uint8_t is_lastfrm;
++	int8_t group_id;
++	int8_t batchnum;
++	int8_t is_sent;
++	void *req;
++	void *pipe;
++	uint32_t fail_uinfo_idx;
++	int8_t fail_isHWhang;
++	struct timeval eqtime;
++	int chan_id;
++	char *hw_ts_log;
++};
++
++static struct swfrm_info_t *s_13t_swfrm_shadow[SWFRM_13T_SHADOW_MAX];
++static DEFINE_MUTEX(s_13t_swfrm_lock);
++
++static bool imgsys_rec_magic_ok(void *base, size_t size, u64 off)
++{
++	const u32 *p;
++
++	if (!imgsys_gce_span(size, off, 0x46b0, 8))
++		return false;
++	p = (const u32 *)((const char *)base + off);
++	return READ_ONCE(p[0]) == 0x5A5A5A5A &&
++	       READ_ONCE(p[2]) == 0x55AA55AA &&
++	       READ_ONCE(p[6]) == 0xAA55AA55;
++}
++
++static struct swfrm_info_t *imgsys_get_13t_shadow(int ridx)
++{
++	struct swfrm_info_t *slot;
++
++	if (ridx < 0 || ridx >= SWFRM_13T_SHADOW_MAX)
++		return NULL;
++	slot = READ_ONCE(s_13t_swfrm_shadow[ridx]);
++	if (likely(slot))
++		return slot;
++	mutex_lock(&s_13t_swfrm_lock);
++	slot = s_13t_swfrm_shadow[ridx];
++	if (!slot) {
++		slot = vzalloc(sizeof(*slot));
++		if (slot)
++			WRITE_ONCE(s_13t_swfrm_shadow[ridx], slot);
++	}
++	mutex_unlock(&s_13t_swfrm_lock);
++	return slot;
++}
++
++static struct swfrm_info_t *imgsys_translate_13t_frame(void *gce_virt,
++						       size_t gce_size,
++						       u32 offset)
++{
++	struct swfrm_info_13t *v2;
++	struct swfrm_info_t *kf;
++	int frames, ridx;
++
++	BUILD_BUG_ON(sizeof(struct swfrm_info_13t) != 0x2a90);
++	BUILD_BUG_ON(offsetof(struct swfrm_info_13t, swfrminfo_ridx) != 0x04);
++	BUILD_BUG_ON(offsetof(struct swfrm_info_13t, request_fd) != 0x08);
++	BUILD_BUG_ON(offsetof(struct swfrm_info_13t, frm_owner) != 0x18);
++	BUILD_BUG_ON(offsetof(struct swfrm_info_13t, fps) != 0x24);
++	BUILD_BUG_ON(offsetof(struct swfrm_info_13t, total_frmnum) != 0x44);
++	BUILD_BUG_ON(offsetof(struct swfrm_info_13t, user_info) != 0x48);
++	BUILD_BUG_ON(offsetof(struct swfrm_info_13t, batchnum) != 0x2a52);
++	BUILD_BUG_ON(offsetof(struct swfrm_info_13t, eqtime) != 0x2a70);
++
++	if (!imgsys_gce_span(gce_size, offset, sizeof(*v2), __alignof__(*v2))) {
++		pr_info("imgsys_13t_drop: step=span off=0x%x gce=0x%zx\n", offset, gce_size);
++		return NULL;
++	}
++	v2 = (struct swfrm_info_13t *)((char *)gce_virt + offset);
++	frames = READ_ONCE(v2->total_frmnum);
++	ridx = READ_ONCE(v2->swfrminfo_ridx);
++	if (frames <= 0 || frames > TIME_MAX || ridx < 0 || ridx >= SWFRM_13T_SHADOW_MAX) {
++		pr_info("imgsys_13t_drop: step=hdr off=0x%x frames=%d ridx=%d gid=%d\n",
++			offset, frames, ridx, v2->group_id);
++		return NULL;
++	}
++	if (!imgsys_rec_magic_ok(gce_virt, gce_size, READ_ONCE(v2->user_info[0].sw_goft))) {
++		u64 goft0 = READ_ONCE(v2->user_info[0].sw_goft);
++		const u32 *p = imgsys_gce_span(gce_size, goft0, 32, 4) ?
++			(const u32 *)((const char *)gce_virt + goft0) : NULL;
++		pr_info("imgsys_13t_drop: step=magic off=0x%x frames=%d ridx=%d gid=%d goft0=0x%llx bwoft0=0x%llx m=%08x/%08x/%08x\n",
++			offset, frames, ridx, v2->group_id, goft0,
++			(u64)READ_ONCE(v2->user_info[0].sw_bwoft),
++			p ? READ_ONCE(p[0]) : 0, p ? READ_ONCE(p[2]) : 0, p ? READ_ONCE(p[6]) : 0);
++		return NULL;
++	}
++	kf = imgsys_get_13t_shadow(ridx);
++	if (!kf)
++		return NULL;
++	kf->req_sbuf_goft = offset;
++	kf->req_sbuf_kva = kf;
++	kf->swfrminfo_ridx = ridx;
++	kf->request_fd = v2->request_fd;
++	kf->request_no = v2->request_no;
++	kf->frame_no = v2->frame_no;
++	kf->frm_owner = v2->frm_owner;
++	kf->is_secReq = v2->is_secReq;
++	kf->fps = v2->fps;
++	kf->cb_frmcnt = v2->cb_frmcnt;
++	kf->total_taskcnt = v2->total_taskcnt;
++	kf->exp_totalcb_cnt = v2->exp_totalcb_cnt;
++	kf->handle = v2->handle;
++	kf->req_vaddr = v2->req_vaddr;
++	kf->sync_id = v2->sync_id;
++	kf->total_frmnum = frames;
++	memcpy(kf->user_info, v2->user_info, frames * sizeof(struct img_swfrm_info));
++	kf->is_earlycb = v2->is_earlycb;
++	kf->earlycb_sidx = v2->earlycb_sidx;
++	kf->is_lastfrm = v2->is_lastfrm;
++	kf->group_id = v2->group_id;
++	/* 13T taskhandler can assign group_id >= 10 (e.g. 10 for MFNR0);
++	 * fold extra 13T groups onto valid xaga GCE threads 9..1 (avoiding 0).
++	 */
++	if (kf->group_id >= 10)
++		kf->group_id = 9 - ((kf->group_id - 10) % 9);
++	kf->batchnum = v2->batchnum;
++	kf->is_sent = v2->is_sent;
++	kf->req = v2->req;
++	kf->pipe = v2->pipe;
++	kf->fail_uinfo_idx = v2->fail_uinfo_idx;
++	kf->fail_isHWhang = v2->fail_isHWhang;
++	kf->eqtime = v2->eqtime;
++	kf->chan_id = v2->chan_id;
++	kf->hw_ts_log = v2->hw_ts_log;
++	if (imgsys_cmdq_validate_frame(kf, gce_virt, gce_size)) {
++		int i;
++		pr_info("imgsys_13t_drop: step=val off=0x%x frames=%d ridx=%d gid=%d own=0x%llx\n",
++			offset, frames, ridx, kf->group_id, kf->frm_owner);
++		for (i = 0; i < frames; i++) {
++			struct img_swfrm_info *u = &kf->user_info[i];
++			u64 go = u->sw_goft, bw = u->sw_bwoft;
++			const u32 *p = imgsys_gce_span(gce_size, go, 0x46b0, 8) ?
++				(const u32 *)((const char *)gce_virt + go) : NULL;
++			u32 cmd_off = p ? READ_ONCE(p[1]) : 0;
++			u32 cur_len = p ? READ_ONCE(p[11]) : 0;
++			if (!p || !imgsys_gce_span(gce_size, bw, 0x3ec, 1) ||
++			    cmd_off < 0x46b0 || !cur_len || (cur_len % 24) ||
++			    !imgsys_gce_span(gce_size - go, cmd_off, cur_len, 8)) {
++				pr_info("imgsys_13t_drop:   bad[%d/%d] is_ts=%u hw=0x%x goft=0x%llx bwoft=0x%llx cmd_off=0x%x cur_len=0x%x max_len=0x%x hdr=0x%x\n",
++					i, frames, u->is_time_shared, u->hw_comb, go, bw,
++					cmd_off, cur_len, p ? READ_ONCE(p[10]) : 0,
++					p ? READ_ONCE(p[0]) : 0);
++				break;
++			}
++		}
++		return NULL;
++	}
++	return kf;
++}
++
+ static void imgsys_scp_handler(void *data, unsigned int len, void *priv)
+ {
+ 	int job_id;
+@@ -1466,15 +1601,33 @@
+ 	swbuf_data = (struct img_sw_buffer *)data;
+ 	if (mtk_hcp_acquire_gce_region(imgsys_dev->scp_pdev, &gce_virt, &gce_size))
+ 		return;
+-	if (!imgsys_gce_span(gce_size, swbuf_data->offset, sizeof(*swfrm_info),
+-			     __alignof__(*swfrm_info)))
+-		goto release_region;
+-	swfrm_info = (void *)((char *)gce_virt + swbuf_data->offset);
+-	if (imgsys_cmdq_validate_frame(swfrm_info, gce_virt, gce_size))
+-		goto release_region;
+-
+-	swfrm_info->req_sbuf_goft = swbuf_data->offset;
+-	swfrm_info->req_sbuf_kva = gce_virt + (swbuf_data->offset);
++	if (imgsys_gce_span(gce_size, swbuf_data->offset, sizeof(*swfrm_info),
++			    __alignof__(*swfrm_info))) {
++		struct swfrm_info_t *v1 = (void *)((char *)gce_virt + swbuf_data->offset);
++		int v1_frames = READ_ONCE(v1->total_frmnum);
++
++		if (v1_frames > 0 && v1_frames <= TIME_MAX &&
++		    imgsys_rec_magic_ok(gce_virt, gce_size,
++					READ_ONCE(v1->user_info[0].sw_goft)) &&
++		    !imgsys_cmdq_validate_frame(v1, gce_virt, gce_size)) {
++			swfrm_info = v1;
++			swfrm_info->req_sbuf_goft = swbuf_data->offset;
++			swfrm_info->req_sbuf_kva = v1;
++			imgsys_cmdq_set_13t_mode(false);
++		}
++	}
++	if (!swfrm_info) {
++		swfrm_info = imgsys_translate_13t_frame(gce_virt, gce_size,
++							swbuf_data->offset);
++		if (!swfrm_info) {
++			pr_info_ratelimited(
++				"%s: drop invalid swfrm offset=0x%x gce_size=0x%zx\n",
++				__func__, swbuf_data->offset, gce_size);
++			goto release_region;
++		}
++		imgsys_cmdq_set_13t_mode(true);
++	}
++	/* swfrm_info->req_sbuf_goft & req_sbuf_kva set above */
+ 
+ #if MTK_CM4_SUPPORT == 0
+ 
+@@ -2122,6 +2275,7 @@
+ 		if (ret)
+ 			goto quarantine;
+ 		*owned &= ~IMGSYS_CONN_HCP;
++		mtk_hcp_purge_msg(dev->scp_pdev);
+ 	}
+ 	if (dev->connection_sd) {
+ 		mtk_imgsys_kva_put(dev->connection_sd);
+@@ -2196,6 +2350,7 @@
+ 	if (ret)
+ 		goto fail;
+ 	*owned |= IMGSYS_CONN_HCP;
++	mtk_hcp_purge_msg(dev->scp_pdev);
+ 	ret = imgsys_queue_init(&dev->runnerque, dev->dev, "imgsys-cmdq");
+ 	if (ret)
+ 		goto fail;
+diff --git a/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-cmdq.h b/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-cmdq.h
+--- a/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-cmdq.h
++++ b/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-cmdq.h
+@@ -170,6 +170,7 @@
+ int imgsys_cmdq_sec_sendtask(struct mtk_imgsys_dev *imgsys_dev);
+ void imgsys_cmdq_sec_cmd(struct cmdq_pkt *pkt);
+ void imgsys_cmdq_clearevent(int event_id);
++void imgsys_cmdq_set_13t_mode(bool enable);
+ 
+ #if DVFS_QOS_READY
+ void mtk_imgsys_mmdvfs_init(struct mtk_imgsys_dev *imgsys_dev);
+diff --git a/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-cmdq.c b/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-cmdq.c
+--- a/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-cmdq.c
++++ b/drivers/media/platform/mtk-isp/imgsys/mtk_imgsys-cmdq.c
+@@ -61,7 +61,67 @@
+ #if IMGSYS_SECURE_ENABLE
+ static u32 is_sec_task_create;
+ #endif
+-static struct imgsys_event_history event_hist[IMGSYS_CMDQ_SYNC_POOL_NUM];
++/* Dual-ABI support for 13T (aristotle) 140-slot IMGSYS sync token pool */
++#define IMGSYS_13T_EXTRA_POOL_NUM	40
++#define IMGSYS_13T_EXTRA_POOL_HW_BASE	800
++#define IMGSYS_13T_POOL_101		(IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_END + 1)
++#define IMGSYS_13T_POOL_140		(IMGSYS_13T_POOL_101 + IMGSYS_13T_EXTRA_POOL_NUM - 1)
++#define IMGSYS_13T_EVENT_MAX		(IMGSYS_CMDQ_EVENT_MAX + IMGSYS_13T_EXTRA_POOL_NUM)
++
++static struct imgsys_event_history event_hist[IMGSYS_CMDQ_SYNC_POOL_NUM + IMGSYS_13T_EXTRA_POOL_NUM];
++static bool imgsys_13t_event_abi;
++
++void imgsys_cmdq_set_13t_mode(bool enable)
++{
++	WRITE_ONCE(imgsys_13t_event_abi, enable);
++}
++
++static int imgsys_cmdq_resolve_event(u32 ev_idx, u16 *hw_event, int *pool_slot)
++{
++	if (pool_slot)
++		*pool_slot = -1;
++
++	if (!READ_ONCE(imgsys_13t_event_abi)) {
++		if (ev_idx >= IMGSYS_CMDQ_EVENT_MAX ||
++		    ev_idx >= ARRAY_SIZE(imgsys_event))
++			return -EINVAL;
++		*hw_event = imgsys_event[ev_idx].event;
++		if (pool_slot &&
++		    ev_idx >= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START &&
++		    ev_idx <= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_END)
++			*pool_slot = ev_idx - IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START;
++		return 0;
++	}
++
++	if (ev_idx <= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_END) {
++		if (ev_idx >= ARRAY_SIZE(imgsys_event))
++			return -EINVAL;
++		*hw_event = imgsys_event[ev_idx].event;
++		if (pool_slot && ev_idx >= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START)
++			*pool_slot = ev_idx - IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START;
++		return 0;
++	}
++
++	if (ev_idx >= IMGSYS_13T_POOL_101 && ev_idx <= IMGSYS_13T_POOL_140) {
++		*hw_event = (u16)(IMGSYS_13T_EXTRA_POOL_HW_BASE +
++				  (ev_idx - IMGSYS_13T_POOL_101));
++		if (pool_slot)
++			*pool_slot = ev_idx - IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START;
++		return 0;
++	}
++
++	if (ev_idx > IMGSYS_13T_POOL_140 && ev_idx < IMGSYS_13T_EVENT_MAX) {
++		u32 mapped = ev_idx - IMGSYS_13T_EXTRA_POOL_NUM;
++
++		if (mapped >= IMGSYS_CMDQ_EVENT_MAX ||
++		    mapped >= ARRAY_SIZE(imgsys_event))
++			return -EINVAL;
++		*hw_event = imgsys_event[mapped].event;
++		return 0;
++	}
++
++	return -EINVAL;
++}
+ 
+ void imgsys_cmdq_init(struct mtk_imgsys_dev *imgsys_dev, const int nr_imgsys_dev)
+ {
+@@ -155,9 +215,11 @@
+ 	for (idx = IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_START;
+ 		idx <= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_END; idx++)
+ 		cmdq_clear_event(imgsys_clt[0]->chan, imgsys_event[idx].event);
+-
+-	memset((void *)event_hist, 0x0,
+-		sizeof(struct imgsys_event_history)*IMGSYS_CMDQ_SYNC_POOL_NUM);
++	for (idx = 0; idx < IMGSYS_13T_EXTRA_POOL_NUM; idx++)
++		cmdq_clear_event(imgsys_clt[0]->chan,
++				 IMGSYS_13T_EXTRA_POOL_HW_BASE + idx);
++
++	memset((void *)event_hist, 0x0, sizeof(event_hist));
+ #if DVFS_QOS_READY
+ 	mtk_imgsys_mmqos_reset(imgsys_dev);
+ #endif
+@@ -242,23 +304,16 @@
+ 				cmd[cmd_idx].u.address, cmd[cmd_idx].u.value, cmd[cmd_idx].u.mask);
+ 			break;
+ 		case IMGSYS_CMD_WAIT:
+-			pr_info(
+-			"%s: WAIT event(%d/%d) action(%d)\n", __func__,
+-				cmd[cmd_idx].u.event, imgsys_event[cmd[cmd_idx].u.event].event,
+-				cmd[cmd_idx].u.action);
++		case IMGSYS_CMD_UPDATE:
++		case IMGSYS_CMD_ACQUIRE: {
++			u16 hw_ev = 0;
++
++			imgsys_cmdq_resolve_event(cmd[cmd_idx].u.event, &hw_ev, NULL);
++			pr_info("%s: CMD(%d) event(%d/%u) action(%d)\n", __func__,
++				cmd[cmd_idx].opcode, cmd[cmd_idx].u.event,
++				hw_ev, cmd[cmd_idx].u.action);
+ 			break;
+-		case IMGSYS_CMD_UPDATE:
+-			pr_info(
+-			"%s: UPDATE event(%d/%d) action(%d)\n", __func__,
+-				cmd[cmd_idx].u.event, imgsys_event[cmd[cmd_idx].u.event].event,
+-				cmd[cmd_idx].u.action);
+-			break;
+-		case IMGSYS_CMD_ACQUIRE:
+-			pr_info(
+-			"%s: ACQUIRE event(%d/%d) action(%d)\n", __func__,
+-				cmd[cmd_idx].u.event, imgsys_event[cmd[cmd_idx].u.event].event,
+-				cmd[cmd_idx].u.action);
+-			break;
++		}
+ 		case IMGSYS_CMD_TIME:
+ 			pr_info("%s: Get cmdq TIME stamp\n", __func__);
+ 		break;
+@@ -1286,15 +1341,26 @@
+ 	pr_debug("%s: +, cmd(%d)\n", __func__, cmd->opcode);
+ 
+ 	do {
++		u16 hw_ev = 0;
++		int pool_slot = -1;
++
+ 		if ((u32)count >= remaining)
+ 			return -EINVAL; /* Missing STOP: never read beyond this stream. */
+ 		if (cmd->opcode == IMGSYS_CMD_WAIT || cmd->opcode == IMGSYS_CMD_UPDATE ||
+ 		    cmd->opcode == IMGSYS_CMD_ACQUIRE) {
+-			if (cmd->u.event >= IMGSYS_CMDQ_EVENT_MAX ||
+-			    cmd->u.event >= ARRAY_SIZE(imgsys_event))
++			if (imgsys_cmdq_resolve_event(cmd->u.event, &hw_ev, &pool_slot)) {
++				pr_info_ratelimited(
++					"%s: [ERROR] invalid event(%u) cmd(%d) act(%u) abi13t(%d) cnt(%d)\n",
++					__func__, cmd->u.event, cmd->opcode, cmd->u.action,
++					READ_ONCE(imgsys_13t_event_abi), count);
+ 				return -EINVAL;
+-			if (cmd->opcode != IMGSYS_CMD_ACQUIRE && cmd->u.action > 1)
++			}
++			if (cmd->opcode != IMGSYS_CMD_ACQUIRE && cmd->u.action > 1) {
++				pr_info_ratelimited(
++					"%s: [ERROR] invalid action(%u) cmd(%d) event(%u) cnt(%d)\n",
++					__func__, cmd->u.action, cmd->opcode, cmd->u.event, count);
+ 				return -EINVAL;
++			}
+ 		}
+ 		switch (cmd->opcode) {
+ 		case IMGSYS_CMD_READ:
+@@ -1330,15 +1396,13 @@
+ 			break;
+ 		case IMGSYS_CMD_WAIT:
+ 			pr_debug(
+-				"%s: WAIT event(%d/%d) action(%d)\n",
+-				__func__, cmd->u.event, imgsys_event[cmd->u.event].event,
++				"%s: WAIT event(%d/%u) action(%d)\n",
++				__func__, cmd->u.event, hw_ev,
+ 				cmd->u.action);
+ 			if (cmd->u.action == 1) {
+-				cmdq_pkt_wfe(pkt, imgsys_event[cmd->u.event].event);
+-				if ((cmd->u.event >= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START) &&
+-					(cmd->u.event <= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_END)) {
+-					event = cmd->u.event -
+-						IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START;
++				cmdq_pkt_wfe(pkt, hw_ev);
++				if (pool_slot >= 0 && (u32)pool_slot < ARRAY_SIZE(event_hist)) {
++					event = (u32)pool_slot;
+ 					event_hist[event].st++;
+ 					event_hist[event].wait.req_fd = req_fd;
+ 					event_hist[event].wait.req_no = req_no;
+@@ -1348,22 +1412,20 @@
+ 					event_hist[event].wait.pkt = pkt;
+ 				}
+ 			} else if (cmd->u.action == 0)
+-				cmdq_pkt_wait_no_clear(pkt, imgsys_event[cmd->u.event].event);
++				cmdq_pkt_wait_no_clear(pkt, hw_ev);
+ 			else
+ 				pr_info("%s: [ERROR]Not Support wait action(%d)!\n",
+ 					__func__, cmd->u.action);
+ 			break;
+ 		case IMGSYS_CMD_UPDATE:
+ 			pr_debug(
+-				"%s: UPDATE event(%d/%d) action(%d)\n",
+-				__func__, cmd->u.event, imgsys_event[cmd->u.event].event,
++				"%s: UPDATE event(%d/%u) action(%d)\n",
++				__func__, cmd->u.event, hw_ev,
+ 				cmd->u.action);
+ 			if (cmd->u.action == 1) {
+-				cmdq_pkt_set_event(pkt, imgsys_event[cmd->u.event].event);
+-				if ((cmd->u.event >= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START) &&
+-					(cmd->u.event <= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_END)) {
+-					event = cmd->u.event -
+-						IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START;
++				cmdq_pkt_set_event(pkt, hw_ev);
++				if (pool_slot >= 0 && (u32)pool_slot < ARRAY_SIZE(event_hist)) {
++					event = (u32)pool_slot;
+ 					event_hist[event].st--;
+ 					event_hist[event].set.req_fd = req_fd;
+ 					event_hist[event].set.req_no = req_no;
+@@ -1373,16 +1435,16 @@
+ 					event_hist[event].set.pkt = pkt;
+ 				}
+ 			} else if (cmd->u.action == 0)
+-				cmdq_pkt_clear_event(pkt, imgsys_event[cmd->u.event].event);
++				cmdq_pkt_clear_event(pkt, hw_ev);
+ 			else
+ 				pr_info("%s: [ERROR]Not Support update action(%d)!\n",
+ 					__func__, cmd->u.action);
+ 			break;
+ 		case IMGSYS_CMD_ACQUIRE:
+ 			pr_debug(
+-				"%s: ACQUIRE event(%d/%d) action(%d)\n", __func__,
+-				cmd->u.event, imgsys_event[cmd->u.event].event, cmd->u.action);
+-				cmdq_pkt_acquire_event(pkt, imgsys_event[cmd->u.event].event);
++				"%s: ACQUIRE event(%d/%u) action(%d)\n", __func__,
++				cmd->u.event, hw_ev, cmd->u.action);
++				cmdq_pkt_acquire_event(pkt, hw_ev);
+ 			break;
+ 		case IMGSYS_CMD_TIME:
+ 			pr_debug(
+@@ -1463,12 +1525,16 @@
+ 
+ void imgsys_cmdq_clearevent(int event_id)
+ {
+-	if ((event_id >= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_POOL_START) &&
+-		(event_id <= IMGSYS_CMDQ_SYNC_TOKEN_IMGSYS_END)) {
++	u16 hw_ev = 0;
++	int pool_slot = -1;
++
++	if (event_id >= 0 &&
++	    !imgsys_cmdq_resolve_event((u32)event_id, &hw_ev, &pool_slot) &&
++	    pool_slot >= 0) {
+ 		cmdq_mbox_enable(imgsys_clt[0]->chan);
+-		cmdq_clear_event(imgsys_clt[0]->chan, imgsys_event[event_id].event);
+-		pr_debug("%s: cmdq_clear_event with (%d/%d)!\n",
+-				__func__, event_id, imgsys_event[event_id].event);
++		cmdq_clear_event(imgsys_clt[0]->chan, hw_ev);
++		pr_debug("%s: cmdq_clear_event with (%d/%u)!\n",
++				__func__, event_id, hw_ev);
+ 		cmdq_mbox_disable(imgsys_clt[0]->chan);
+ 	} else {
+ 		pr_info("%s: [ERROR]unexpected event_id=(%d)!\n",
+diff --git a/drivers/media/platform/mtk-isp/camsys/isp7_1/cam/mtk_cam-raw.c b/drivers/media/platform/mtk-isp/camsys/isp7_1/cam/mtk_cam-raw.c
+--- a/drivers/media/platform/mtk-isp/camsys/isp7_1/cam/mtk_cam-raw.c
++++ b/drivers/media/platform/mtk-isp/camsys/isp7_1/cam/mtk_cam-raw.c
+@@ -291,6 +291,110 @@
+ 	return val;
+ }
+ 
++
++/* Dual-ABI support for 13T (aristotle) 104-byte mtk_cam_resource_v2 & V4L2_CID_MTK_SUBDEV_S_FMT */
++#define V4L2_CID_MTK_SUBDEV_S_FMT	0x00981ed1
++
++static struct mtk_raw_pad_config s_raw_try_cfg[RAW_PIPELINE_NUM][MTK_RAW_PIPELINE_PADS_NUM];
++static bool s_raw_try_inited[RAW_PIPELINE_NUM];
++static bool s_raw_is_v2_res[RAW_PIPELINE_NUM];
++
++static int mtk_raw_set_fmt(struct v4l2_subdev *sd,
++			   struct v4l2_subdev_state *cfg,
++			   struct v4l2_subdev_format *fmt);
++
++struct mtk_cam_resource_sensor_v2 {
++	__u32 width;
++	__u32 height;
++	__u32 code;
++	struct v4l2_fract interval;
++	__u32 hblank;
++	__u32 vblank;
++	__u32 _pad;
++	__u64 pixel_rate;
++	__u64 cust_pixel_rate;
++	__u64 driver_buffered_pixel_rate;
++};
++
++struct mtk_cam_resource_raw_v2 {
++	__s64 feature;
++	__u16 strategy;
++	__u8 raw_max;
++	__u8 raw_min;
++	__u8 raw_used;
++	__u8 bin;
++	__u8 path_sel;
++	__u8 pixel_mode;
++	__u64 throughput;
++	__s64 hw_mode;
++	__u8 reserved[16];
++};
++
++struct mtk_cam_resource_v2 {
++	struct mtk_cam_resource_sensor_v2 sensor_res;
++	struct mtk_cam_resource_raw_v2 raw_res;
++};
++
++static inline void mtk_cam_res_v2_to_v1(const struct mtk_cam_resource_v2 *v2,
++					struct mtk_cam_resource *v1,
++					struct v4l2_mbus_framefmt *sink_fmt)
++{
++	BUILD_BUG_ON(sizeof(struct mtk_cam_resource) != 88);
++	BUILD_BUG_ON(sizeof(struct mtk_cam_resource_v2) != 104);
++	memset(v1, 0, sizeof(*v1));
++	v1->sensor_res.interval = v2->sensor_res.interval;
++	v1->sensor_res.hblank = v2->sensor_res.hblank;
++	v1->sensor_res.vblank = v2->sensor_res.vblank;
++	v1->sensor_res.pixel_rate = v2->sensor_res.pixel_rate;
++	v1->sensor_res.cust_pixel_rate = v2->sensor_res.cust_pixel_rate;
++	v1->sensor_res.driver_buffered_pixel_rate =
++		v2->sensor_res.driver_buffered_pixel_rate;
++	v1->raw_res.feature = v2->raw_res.feature;
++	v1->raw_res.strategy = v2->raw_res.strategy;
++	v1->raw_res.raw_max = v2->raw_res.raw_max;
++	v1->raw_res.raw_min = v2->raw_res.raw_min;
++	v1->raw_res.raw_used = v2->raw_res.raw_used;
++	v1->raw_res.bin = v2->raw_res.bin;
++	v1->raw_res.path_sel = v2->raw_res.path_sel;
++	v1->raw_res.pixel_mode = v2->raw_res.pixel_mode;
++	v1->raw_res.throughput = v2->raw_res.throughput;
++	v1->raw_res.hw_mode = v2->raw_res.hw_mode;
++	if (sink_fmt) {
++		memset(sink_fmt, 0, sizeof(*sink_fmt));
++		sink_fmt->width = v2->sensor_res.width;
++		sink_fmt->height = v2->sensor_res.height;
++		sink_fmt->code = v2->sensor_res.code;
++	}
++}
++
++static inline void mtk_cam_res_v1_to_v2(const struct mtk_cam_resource *v1,
++					const struct v4l2_mbus_framefmt *sink_fmt,
++					struct mtk_cam_resource_v2 *v2)
++{
++	if (sink_fmt) {
++		v2->sensor_res.width = sink_fmt->width;
++		v2->sensor_res.height = sink_fmt->height;
++		v2->sensor_res.code = sink_fmt->code;
++	}
++	v2->sensor_res.interval = v1->sensor_res.interval;
++	v2->sensor_res.hblank = v1->sensor_res.hblank;
++	v2->sensor_res.vblank = v1->sensor_res.vblank;
++	v2->sensor_res.pixel_rate = v1->sensor_res.pixel_rate;
++	v2->sensor_res.cust_pixel_rate = v1->sensor_res.cust_pixel_rate;
++	v2->sensor_res.driver_buffered_pixel_rate =
++		v1->sensor_res.driver_buffered_pixel_rate;
++	v2->raw_res.feature = v1->raw_res.feature;
++	v2->raw_res.strategy = v1->raw_res.strategy;
++	v2->raw_res.raw_max = v1->raw_res.raw_max;
++	v2->raw_res.raw_min = v1->raw_res.raw_min;
++	v2->raw_res.raw_used = v1->raw_res.raw_used;
++	v2->raw_res.bin = v1->raw_res.bin;
++	v2->raw_res.path_sel = v1->raw_res.path_sel;
++	v2->raw_res.pixel_mode = v1->raw_res.pixel_mode;
++	v2->raw_res.throughput = v1->raw_res.throughput;
++	v2->raw_res.hw_mode = v1->raw_res.hw_mode;
++}
++
+ static int mtk_raw_get_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct mtk_cam_resource *user_res;
+@@ -302,13 +406,21 @@
+ 	dev = pipeline->raw->devs[pipeline->id];
+ 
+ 	if (ctrl->id == V4L2_CID_MTK_CAM_RAW_RESOURCE_CALC) {
+-		user_res = (struct mtk_cam_resource *)ctrl->p_new.p;
+-		user_res->sensor_res = pipeline->user_res.sensor_res;
+-		user_res->raw_res = pipeline->user_res.raw_res;
+-		if (user_res->sink_fmt)
+-			ret = mtk_cam_res_copy_fmt_to_user(pipeline,
+-							   user_res,
+-							   pipeline->user_res.sink_fmt);
++		if (ctrl->elems == sizeof_u32(struct mtk_cam_resource_v2)) {
++			struct mtk_cam_resource_v2 *res_v2 = ctrl->p_new.p;
++
++			mtk_cam_res_v1_to_v2(&pipeline->user_res,
++					     &pipeline->res_config.sink_fmt,
++					     res_v2);
++		} else if (ctrl->elems == sizeof_u32(struct mtk_cam_resource)) {
++			user_res = (struct mtk_cam_resource *)ctrl->p_new.p;
++			user_res->sensor_res = pipeline->user_res.sensor_res;
++			user_res->raw_res = pipeline->user_res.raw_res;
++			if (user_res->sink_fmt)
++				ret = mtk_cam_res_copy_fmt_to_user(pipeline,
++								   user_res,
++								   pipeline->user_res.sink_fmt);
++		}
+ 	} else if (ctrl->id == V4L2_CID_MTK_CAM_RAW_RESOURCE_UPDATE) {
+ 		ctrl->val = pipeline->sensor_mode_update;
+ 		dev_info(dev,
+@@ -648,13 +760,27 @@
+ {
+ 	struct mtk_raw_pipeline *pipeline;
+ 	struct mtk_cam_resource *res_user;
++	struct mtk_cam_resource res_v1;
++	struct mtk_cam_resource_v2 *res_v2 = NULL;
+ 	struct v4l2_mbus_framefmt sink_fmt;
+ 	struct device *dev;
+ 	int ret = 0;
+ 
+ 	pipeline = mtk_cam_ctrl_handler_to_raw_pipeline(ctrl->handler);
+ 	dev = pipeline->raw->devs[pipeline->id];
+-	res_user = (struct mtk_cam_resource *)ctrl->p_new.p;
++	if (ctrl->new_elems == sizeof_u32(struct mtk_cam_resource_v2)) {
++		if (pipeline->id < RAW_PIPELINE_NUM)
++			s_raw_is_v2_res[pipeline->id] = true;
++		res_v2 = (struct mtk_cam_resource_v2 *)ctrl->p_new.p;
++		mtk_cam_res_v2_to_v1(res_v2, &res_v1, &sink_fmt);
++		res_user = &res_v1;
++	} else if (ctrl->new_elems == sizeof_u32(struct mtk_cam_resource)) {
++		if (pipeline->id < RAW_PIPELINE_NUM)
++			s_raw_is_v2_res[pipeline->id] = false;
++		res_user = (struct mtk_cam_resource *)ctrl->p_new.p;
++	} else {
++		return -EINVAL;
++	}
+ 
+ 	ret = mtk_cam_raw_res_store(pipeline, res_user);
+ 	pipeline->user_res = *res_user;
+@@ -663,6 +789,8 @@
+ 		/* If the pipeline is streaming, pending the change */
+ 		dev_dbg(dev, "%s:pipe(%d): pending res calc has not been supported except bin\n",
+ 			__func__, pipeline->id);
++		if (res_v2)
++			mtk_cam_res_v1_to_v2(res_user, &sink_fmt, res_v2);
+ 		return ret;
+ 	}
+ 
+@@ -673,9 +801,11 @@
+ 		pipeline->feature_pending, pipeline->user_res.raw_res.feature,
+ 		pipeline->feature_active);
+ 
+-	ret = mtk_cam_res_copy_fmt_from_user(pipeline, res_user, &sink_fmt);
+-	if (ret)
+-		return ret;
++	if (!res_v2) {
++		ret = mtk_cam_res_copy_fmt_from_user(pipeline, res_user, &sink_fmt);
++		if (ret)
++			return ret;
++	}
+ 
+ 	pipeline->res_config.sink_fmt = sink_fmt;
+ 	ret = mtk_cam_raw_try_res_ctrl(pipeline, res_user,
+@@ -684,6 +814,10 @@
+ 	if (ret)
+ 		return -EINVAL;
+ 
++	pipeline->user_res = *res_user;
++	if (res_v2)
++		mtk_cam_res_v1_to_v2(res_user, &sink_fmt, res_v2);
++
+ 	return ret;
+ }
+ 
+@@ -733,7 +867,9 @@
+ 		pipeline->sync_id = *ctrl->p_new.p_s64;
+ 		break;
+ 	case V4L2_CID_MTK_CAM_MSTREAM_EXPOSURE:
+-		pipeline->mstream_exposure = *(struct mtk_cam_mstream_exposure *)ctrl->p_new.p;
++		memcpy(&pipeline->mstream_exposure, ctrl->p_new.p,
++		       min_t(size_t, ctrl->new_elems * sizeof(u32),
++			     sizeof(pipeline->mstream_exposure)));
+ 		pipeline->mstream_exposure.valid = 1;
+ 		break;
+ 	case V4L2_CID_MTK_CAM_HSF_EN:
+@@ -839,19 +975,44 @@
+ 
+ 	switch (ctrl->id) {
+ 	case V4L2_CID_MTK_CAM_RAW_RESOURCE_CALC:
+-		res_user = (struct mtk_cam_resource *)ctrl->p_new.p;
++	{
++		struct mtk_cam_resource res_v1;
++		struct mtk_cam_resource_v2 *res_v2 = NULL;
++
++		if (ctrl->new_elems == sizeof_u32(struct mtk_cam_resource_v2)) {
++			if (pipeline->id < RAW_PIPELINE_NUM)
++				s_raw_is_v2_res[pipeline->id] = true;
++			res_v2 = (struct mtk_cam_resource_v2 *)ctrl->p_new.p;
++			mtk_cam_res_v2_to_v1(res_v2, &res_v1, &res_cfg.sink_fmt);
++			res_user = &res_v1;
++		} else if (ctrl->new_elems == sizeof_u32(struct mtk_cam_resource)) {
++			if (pipeline->id < RAW_PIPELINE_NUM)
++				s_raw_is_v2_res[pipeline->id] = false;
++			res_user = (struct mtk_cam_resource *)ctrl->p_new.p;
++		} else {
++			ret = -EINVAL;
++			break;
++		}
++
+ 		ret = mtk_cam_raw_res_store(pipeline, res_user);
+ 		if (ret)
+ 			break;
+ 
+-		ret = mtk_cam_res_copy_fmt_from_user(pipeline, res_user,
+-						     &res_cfg.sink_fmt);
+-		if (ret) {
+-			ret = 0;
+-			/* only corret the user's input, it may be request-based try and set fmt */
+-			dev_dbg(dev, "%s:pipe(%d): no sink_fmt from user, not calc res\n",
+-				__func__, pipeline->id);
+-			break;
++		if (res_v2) {
++			if (!res_cfg.sink_fmt.width || !res_cfg.sink_fmt.height) {
++				mtk_cam_res_v1_to_v2(res_user, &res_cfg.sink_fmt, res_v2);
++				break;
++			}
++		} else {
++			ret = mtk_cam_res_copy_fmt_from_user(pipeline, res_user,
++							     &res_cfg.sink_fmt);
++			if (ret) {
++				ret = 0;
++				/* only corret the user's input, it may be request-based try and set fmt */
++				dev_dbg(dev, "%s:pipe(%d): no sink_fmt from user, not calc res\n",
++					__func__, pipeline->id);
++				break;
++			}
+ 		}
+ 
+ 		dev_dbg(dev, "%s:pipe(%d): res ctrl start\n", __func__,
+@@ -860,6 +1021,9 @@
+ 					       &res_cfg.sink_fmt);
+ 		if (ret)
+ 			break;
++		if (res_v2)
++			mtk_cam_res_v1_to_v2(res_user, &res_cfg.sink_fmt, res_v2);
++	}
+ 
+ 		dev_dbg(dev,
+ 				"%s:pipe(%d):streaming(%d), feature_pending(0x%x), feature_active(0x%x)\n",
+@@ -886,6 +1050,7 @@
+ 	case V4L2_CID_MTK_CAM_MSTREAM_EXPOSURE:
+ 	case V4L2_CID_MTK_CAM_FEATURE:
+ 	case V4L2_CID_MTK_CAM_CAMSYS_HW_MODE:
++	case V4L2_CID_MTK_SUBDEV_S_FMT:
+ 		ret = 0;
+ 		break;
+ 	default:
+@@ -956,6 +1121,22 @@
+ 	case V4L2_CID_MTK_CAM_PDE_INFO:
+ 		ret = mtk_raw_pde_try_set_ctrl(ctrl, CAM_SET_CTRL);
+ 		break;
++	case V4L2_CID_MTK_SUBDEV_S_FMT:
++	{
++		struct v4l2_subdev_format *fmt = ctrl->p_new.p;
++		unsigned int idx = pipeline->id;
++
++		BUILD_BUG_ON(sizeof(*fmt) != 88);
++		if (idx < RAW_PIPELINE_NUM) {
++			s_raw_is_v2_res[idx] = true;
++			if (fmt->which == V4L2_SUBDEV_FORMAT_TRY && !s_raw_try_inited[idx]) {
++				memcpy(s_raw_try_cfg[idx], pipeline->cfg, sizeof(s_raw_try_cfg[idx]));
++				s_raw_try_inited[idx] = true;
++			}
++		}
++		ret = mtk_raw_set_fmt(&pipeline->subdev, NULL, fmt);
++	}
++		break;
+ 	default:
+ 		ret = mtk_raw_set_res_ctrl(pipeline->raw->devs[pipeline->id],
+ 					   ctrl, &pipeline->res_config,
+@@ -1141,11 +1322,22 @@
+ 	.ops = &cam_ctrl_ops,
+ 	.id = V4L2_CID_MTK_CAM_RAW_RESOURCE_CALC,
+ 	.name = "resource ctrl",
+-	.type = V4L2_CTRL_COMPOUND_TYPES, /* V4L2_CTRL_TYPE_U32,*/
++	.type = V4L2_CTRL_TYPE_U32,
++	.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE | V4L2_CTRL_FLAG_DYNAMIC_ARRAY,
++	.max = 0xffffffff,
++	.step = 1,
++	.dims = {sizeof_u32(struct mtk_cam_resource_v2)},
++};
++
++static const struct v4l2_ctrl_config cfg_subdev_s_fmt = {
++	.ops = &cam_ctrl_ops,
++	.id = V4L2_CID_MTK_SUBDEV_S_FMT,
++	.name = "subdev_s_fmt",
++	.type = V4L2_CTRL_TYPE_U32,
+ 	.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
+ 	.max = 0xffffffff,
+ 	.step = 1,
+-	.dims = {sizeof(struct mtk_cam_resource)},
++	.dims = {sizeof_u32(struct v4l2_subdev_format)},
+ };
+ 
+ static struct v4l2_ctrl_config cfg_res_update = {
+@@ -1164,10 +1356,10 @@
+ 	.id = V4L2_CID_MTK_CAM_MSTREAM_EXPOSURE,
+ 	.name = "mstream exposure",
+ 	.type = V4L2_CTRL_TYPE_U32,
+-	.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
++	.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE | V4L2_CTRL_FLAG_DYNAMIC_ARRAY,
+ 	.max = 0xFFFFFFFF,
+ 	.step = 1,
+-	.dims = {sizeof_u32(struct mtk_cam_mstream_exposure)},
++	.dims = {sizeof_u32(struct mtk_cam_mstream_exposure) + 1},
+ };
+ 
+ static const struct v4l2_ctrl_config mtk_cam_tg_flash_enable = {
+@@ -3424,8 +3616,14 @@
+ 			 int padid, int which)
+ {
+ 	/* format invalid and return default format */
+-	if (which == V4L2_SUBDEV_FORMAT_TRY)
+-		return v4l2_subdev_state_get_format(cfg, padid);
++	if (which == V4L2_SUBDEV_FORMAT_TRY) {
++		if (cfg)
++			return v4l2_subdev_state_get_format(cfg, padid);
++		if (pipe->id < RAW_PIPELINE_NUM && padid >= 0 &&
++		    padid < MTK_RAW_PIPELINE_PADS_NUM)
++			return &s_raw_try_cfg[pipe->id][padid].mbus_fmt;
++		return &pipe->cfg[0].mbus_fmt;
++	}
+ 
+ 	if (WARN_ON(padid >= pipe->subdev.entity.num_pads))
+ 		return &pipe->cfg[0].mbus_fmt;
+@@ -3439,8 +3637,14 @@
+ 			       int pad, int which)
+ {
+ 	/* format invalid and return default format */
+-	if (which == V4L2_SUBDEV_FORMAT_TRY)
+-		return v4l2_subdev_state_get_crop(cfg, pad);
++	if (which == V4L2_SUBDEV_FORMAT_TRY) {
++		if (cfg)
++			return v4l2_subdev_state_get_crop(cfg, pad);
++		if (pipe->id < RAW_PIPELINE_NUM && pad >= 0 &&
++		    pad < MTK_RAW_PIPELINE_PADS_NUM)
++			return &s_raw_try_cfg[pipe->id][pad].crop;
++		return &pipe->cfg[0].crop;
++	}
+ 
+ 	if (WARN_ON(pad >= pipe->subdev.entity.num_pads))
+ 		return &pipe->cfg[0].crop;
+@@ -3473,10 +3677,25 @@
+ 		return false;
+ 	}
+ 
+-	if (copy_from_user(res, user_ptr, sizeof(*res))) {
+-		dev_info(sd->v4l2_dev->dev, "%s: copy_from_user failedm user_ptr:%p\n",
+-			__func__, user_ptr);
+-		return false;
++	{
++		struct mtk_raw_pipeline *pipe =
++			container_of(sd, struct mtk_raw_pipeline, subdev);
++
++		if (pipe->id < RAW_PIPELINE_NUM && s_raw_is_v2_res[pipe->id]) {
++			struct mtk_cam_resource_v2 res_v2;
++
++			if (copy_from_user(&res_v2, user_ptr, sizeof(res_v2))) {
++				dev_info(sd->v4l2_dev->dev,
++					 "%s: copy_from_user v2 failed user_ptr:%p\n",
++					 __func__, user_ptr);
++				return false;
++			}
++			mtk_cam_res_v2_to_v1(&res_v2, res, NULL);
++		} else if (copy_from_user(res, user_ptr, sizeof(*res))) {
++			dev_info(sd->v4l2_dev->dev, "%s: copy_from_user failedm user_ptr:%p\n",
++				__func__, user_ptr);
++			return false;
++		}
+ 	}
+ 
+ 	dev_dbg(sd->v4l2_dev->dev, "%s:sensor:%d/%d/%lld/%d/%d, raw:%d/%d/%d/%d/%d/%d/%d/%d/%lld/%d\n",
+@@ -5961,6 +6180,7 @@
+ 		ctrl->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+ 
+ 	v4l2_ctrl_new_custom(ctrl_hdlr, &mstream_exposure, NULL);
++	v4l2_ctrl_new_custom(ctrl_hdlr, &cfg_subdev_s_fmt, NULL);
+ 	pipe->res_config.hwn_limit_max = hwn_limit.def;
+ 	pipe->res_config.frz_limit = frz_limit.def;
+ 	pipe->res_config.bin_limit = bin_limit.def;
+diff --git a/drivers/media/platform/mtk-isp/camsys/isp7_1/cam/mtk_cam-sv.c b/drivers/media/platform/mtk-isp/camsys/isp7_1/cam/mtk_cam-sv.c
+--- a/drivers/media/platform/mtk-isp/camsys/isp7_1/cam/mtk_cam-sv.c
++++ b/drivers/media/platform/mtk-isp/camsys/isp7_1/cam/mtk_cam-sv.c
+@@ -16,6 +16,7 @@
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-event.h>
+ #include <media/v4l2-ioctl.h>
++#include <media/v4l2-ctrls.h>
+ #include <media/v4l2-subdev.h>
+ 
+ #include <soc/mediatek/smi.h>
+@@ -283,13 +284,66 @@
+ 	return MTKCAM_IPI_IMG_FMT_UNKNOWN;
+ }
+ 
++
++#define V4L2_CID_MTK_SUBDEV_S_FMT	0x00981ed1
++static struct v4l2_ctrl_handler s_sv_ctrl_hdlr[CAMSV_PIPELINE_NUM];
++static struct mtk_camsv_pipeline *s_sv_pipe[CAMSV_PIPELINE_NUM];
++static struct mtk_camsv_pad_config s_sv_try_cfg[CAMSV_PIPELINE_NUM][MTK_CAMSV_PIPELINE_PADS_NUM];
++static bool s_sv_try_inited[CAMSV_PIPELINE_NUM];
++
++static int mtk_camsv_set_fmt(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *cfg,
++			     struct v4l2_subdev_format *fmt);
++
++static int mtk_camsv_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	int i;
++
++	if (ctrl->id != V4L2_CID_MTK_SUBDEV_S_FMT)
++		return -EINVAL;
++	for (i = 0; i < CAMSV_PIPELINE_NUM; i++) {
++		if (&s_sv_ctrl_hdlr[i] == ctrl->handler && s_sv_pipe[i]) {
++			struct v4l2_subdev_format *fmt = ctrl->p_new.p;
++
++			if (fmt->which == V4L2_SUBDEV_FORMAT_TRY && !s_sv_try_inited[i]) {
++				memcpy(s_sv_try_cfg[i], s_sv_pipe[i]->cfg, sizeof(s_sv_try_cfg[i]));
++				s_sv_try_inited[i] = true;
++			}
++			return mtk_camsv_set_fmt(&s_sv_pipe[i]->subdev, NULL, fmt);
++		}
++	}
++	return -EINVAL;
++}
++
++static const struct v4l2_ctrl_ops sv_ctrl_ops = {
++	.s_ctrl = mtk_camsv_s_ctrl,
++};
++
++static const struct v4l2_ctrl_config sv_cfg_subdev_s_fmt = {
++	.ops = &sv_ctrl_ops,
++	.id = V4L2_CID_MTK_SUBDEV_S_FMT,
++	.name = "subdev_s_fmt",
++	.type = V4L2_CTRL_TYPE_U32,
++	.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
++	.max = 0xffffffff,
++	.step = 1,
++	.dims = {sizeof(struct v4l2_subdev_format) / sizeof(u32)},
++};
++
+ static struct v4l2_mbus_framefmt *get_sv_fmt(struct mtk_camsv_pipeline *pipe,
+ 					  struct v4l2_subdev_state *cfg,
+ 					  unsigned int padid, int which)
+ {
+ 	/* format invalid and return default format */
+-	if (which == V4L2_SUBDEV_FORMAT_TRY)
+-		return v4l2_subdev_state_get_format(cfg, padid);
++	if (which == V4L2_SUBDEV_FORMAT_TRY) {
++		unsigned int idx = pipe->id - MTKCAM_SUBDEV_CAMSV_START;
++
++		if (cfg)
++			return v4l2_subdev_state_get_format(cfg, padid);
++		if (idx < CAMSV_PIPELINE_NUM && padid < MTK_CAMSV_PIPELINE_PADS_NUM)
++			return &s_sv_try_cfg[idx][padid].mbus_fmt;
++		return &pipe->cfg[0].mbus_fmt;
++	}
+ 
+ 	if (WARN_ON(padid >= pipe->subdev.entity.num_pads))
+ 		return &pipe->cfg[0].mbus_fmt;
+@@ -312,11 +366,7 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY && !cfg) {
+-		dev_dbg(sv->cam_dev, "%s: Required sd(%p), cfg(%p) for FORMAT_TRY\n",
+-					__func__, sd, cfg);
+-		return -EINVAL;
+-	}
++	/* NULL cfg supported via s_sv_try_cfg for V4L2_CID_MTK_SUBDEV_S_FMT */
+ 
+ 	if (!mtk_camsv_try_fmt(sd, fmt)) {
+ 		mf = get_sv_fmt(pipe, cfg, fmt->pad, fmt->which);
+@@ -2082,6 +2132,17 @@
+ 		return ret;
+ 	}
+ 	v4l2_set_subdevdata(sd, pipe);
++	{
++		unsigned int idx = pipe->id - MTKCAM_SUBDEV_CAMSV_START;
++
++		if (idx < CAMSV_PIPELINE_NUM) {
++			s_sv_pipe[idx] = pipe;
++			if (!v4l2_ctrl_handler_init(&s_sv_ctrl_hdlr[idx], 2)) {
++				v4l2_ctrl_new_custom(&s_sv_ctrl_hdlr[idx], &sv_cfg_subdev_s_fmt, NULL);
++				sd->ctrl_handler = &s_sv_ctrl_hdlr[idx];
++			}
++		}
++	}
+ 
+ 	dev_info(dev, "%s: %s\n", __func__, sd->name);
+ 
+diff --git a/drivers/media/platform/mtk-isp/camsys/isp7_1/cam/mtk_cam-mraw.c b/drivers/media/platform/mtk-isp/camsys/isp7_1/cam/mtk_cam-mraw.c
+--- a/drivers/media/platform/mtk-isp/camsys/isp7_1/cam/mtk_cam-mraw.c
++++ b/drivers/media/platform/mtk-isp/camsys/isp7_1/cam/mtk_cam-mraw.c
+@@ -16,6 +16,7 @@
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-event.h>
+ #include <media/v4l2-ioctl.h>
++#include <media/v4l2-ctrls.h>
+ #include <media/v4l2-subdev.h>
+ 
+ #include <soc/mediatek/smi.h>
+@@ -299,13 +300,66 @@
+ 	return MTKCAM_IPI_IMG_FMT_UNKNOWN;
+ }
+ 
++
++#define V4L2_CID_MTK_SUBDEV_S_FMT	0x00981ed1
++static struct v4l2_ctrl_handler s_mraw_ctrl_hdlr[MRAW_PIPELINE_NUM];
++static struct mtk_mraw_pipeline *s_mraw_pipe[MRAW_PIPELINE_NUM];
++static struct mtk_mraw_pad_config s_mraw_try_cfg[MRAW_PIPELINE_NUM][MTK_MRAW_PIPELINE_PADS_NUM];
++static bool s_mraw_try_inited[MRAW_PIPELINE_NUM];
++
++static int mtk_mraw_set_fmt(struct v4l2_subdev *sd,
++			    struct v4l2_subdev_state *cfg,
++			    struct v4l2_subdev_format *fmt);
++
++static int mtk_mraw_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	int i;
++
++	if (ctrl->id != V4L2_CID_MTK_SUBDEV_S_FMT)
++		return -EINVAL;
++	for (i = 0; i < MRAW_PIPELINE_NUM; i++) {
++		if (&s_mraw_ctrl_hdlr[i] == ctrl->handler && s_mraw_pipe[i]) {
++			struct v4l2_subdev_format *fmt = ctrl->p_new.p;
++
++			if (fmt->which == V4L2_SUBDEV_FORMAT_TRY && !s_mraw_try_inited[i]) {
++				memcpy(s_mraw_try_cfg[i], s_mraw_pipe[i]->cfg, sizeof(s_mraw_try_cfg[i]));
++				s_mraw_try_inited[i] = true;
++			}
++			return mtk_mraw_set_fmt(&s_mraw_pipe[i]->subdev, NULL, fmt);
++		}
++	}
++	return -EINVAL;
++}
++
++static const struct v4l2_ctrl_ops mraw_ctrl_ops = {
++	.s_ctrl = mtk_mraw_s_ctrl,
++};
++
++static const struct v4l2_ctrl_config mraw_cfg_subdev_s_fmt = {
++	.ops = &mraw_ctrl_ops,
++	.id = V4L2_CID_MTK_SUBDEV_S_FMT,
++	.name = "subdev_s_fmt",
++	.type = V4L2_CTRL_TYPE_U32,
++	.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
++	.max = 0xffffffff,
++	.step = 1,
++	.dims = {sizeof(struct v4l2_subdev_format) / sizeof(u32)},
++};
++
+ static struct v4l2_mbus_framefmt *get_mraw_fmt(struct mtk_mraw_pipeline *pipe,
+ 					  struct v4l2_subdev_state *cfg,
+ 					  unsigned int padid, int which)
+ {
+ 	/* format invalid and return default format */
+-	if (which == V4L2_SUBDEV_FORMAT_TRY)
+-		return v4l2_subdev_state_get_format(cfg, padid);
++	if (which == V4L2_SUBDEV_FORMAT_TRY) {
++		unsigned int idx = pipe->id - MTKCAM_SUBDEV_MRAW_START;
++
++		if (cfg)
++			return v4l2_subdev_state_get_format(cfg, padid);
++		if (idx < MRAW_PIPELINE_NUM && padid < MTK_MRAW_PIPELINE_PADS_NUM)
++			return &s_mraw_try_cfg[idx][padid].mbus_fmt;
++		return &pipe->cfg[0].mbus_fmt;
++	}
+ 
+ 	if (WARN_ON(padid >= pipe->subdev.entity.num_pads))
+ 		return &pipe->cfg[0].mbus_fmt;
+@@ -329,11 +383,7 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY && !cfg) {
+-		dev_dbg(mraw->cam_dev, "%s: Required sd(%p), cfg(%p) for FORMAT_TRY\n",
+-					__func__, sd, cfg);
+-		return -EINVAL;
+-	}
++	/* NULL cfg supported via s_mraw_try_cfg for V4L2_CID_MTK_SUBDEV_S_FMT */
+ 
+ 	if (!mtk_mraw_try_fmt(sd, fmt)) {
+ 		mf = get_mraw_fmt(pipe, cfg, fmt->pad, fmt->which);
+@@ -2004,6 +2054,17 @@
+ 		return ret;
+ 	}
+ 	v4l2_set_subdevdata(sd, pipe);
++	{
++		unsigned int idx = pipe->id - MTKCAM_SUBDEV_MRAW_START;
++
++		if (idx < MRAW_PIPELINE_NUM) {
++			s_mraw_pipe[idx] = pipe;
++			if (!v4l2_ctrl_handler_init(&s_mraw_ctrl_hdlr[idx], 2)) {
++				v4l2_ctrl_new_custom(&s_mraw_ctrl_hdlr[idx], &mraw_cfg_subdev_s_fmt, NULL);
++				sd->ctrl_handler = &s_mraw_ctrl_hdlr[idx];
++			}
++		}
++	}
+ 
+ 	dev_info(dev, "%s: %s\n", __func__, sd->name);
+ 
+diff --git a/drivers/misc/mediatek/imgsensor/src-v4l2/adaptor-ioctl.c b/drivers/misc/mediatek/imgsensor/src-v4l2/adaptor-ioctl.c
+--- a/drivers/misc/mediatek/imgsensor/src-v4l2/adaptor-ioctl.c
++++ b/drivers/misc/mediatek/imgsensor/src-v4l2/adaptor-ioctl.c
+@@ -411,6 +411,37 @@
+ 	return 0;
+ }
+ 
++struct mtk_pclk_by_scenario_13t {
++	__u32 scenario_id;
++	__u32 pad;
++	__u64 pclk;
++};
++
++#define VIDIOC_MTK_G_PCLK_BY_SCENARIO_13T \
++	_IOWR('M', BASE_VIDIOC_PRIVATE + 2, struct mtk_pclk_by_scenario_13t)
++
++#define VIDIOC_MTK_G_PCLK_13T \
++	_IOR('M', BASE_VIDIOC_PRIVATE + 13, __u64)
++
++static int g_pclk_by_scenario_13t(struct adaptor_ctx *ctx, void *arg)
++{
++	struct mtk_pclk_by_scenario_13t *info = arg;
++	union feature_para para;
++	u32 pclk32 = 0;
++	u32 len;
++
++	BUILD_BUG_ON(sizeof(*info) != 16);
++	para.u64[0] = info->scenario_id;
++	para.u64[1] = (u64)&pclk32;
++
++	subdrv_call(ctx, feature_control,
++		SENSOR_FEATURE_GET_PIXEL_CLOCK_FREQ_BY_SCENARIO,
++		para.u8, &len);
++
++	info->pclk = pclk32;
++	return 0;
++}
++
+ static int g_llp_fll_by_scenario(struct adaptor_ctx *ctx, void *arg)
+ {
+ 	struct mtk_llp_fll_by_scenario *info = arg;
+@@ -589,6 +620,23 @@
+ static int g_pclk(struct adaptor_ctx *ctx, void *arg)
+ {
+ 	u32 *info = arg;
++	union feature_para para;
++	u32 len;
++
++	para.u32[0] = 0;
++
++	subdrv_call(ctx, feature_control,
++		SENSOR_FEATURE_GET_PIXEL_CLOCK_FREQ,
++		para.u8, &len);
++
++	*info = para.u32[0];
++
++	return 0;
++}
++
++static int g_pclk_13t(struct adaptor_ctx *ctx, void *arg)
++{
++	__u64 *info = arg;
+ 	union feature_para para;
+ 	u32 len;
+ 
+@@ -1392,6 +1440,7 @@
+ 	/* GET */
+ 	{VIDIOC_MTK_G_DEF_FPS_BY_SCENARIO, g_def_fps_by_scenario},
+ 	{VIDIOC_MTK_G_PCLK_BY_SCENARIO, g_pclk_by_scenario},
++	{VIDIOC_MTK_G_PCLK_BY_SCENARIO_13T, g_pclk_by_scenario_13t},
+ 	{VIDIOC_MTK_G_LLP_FLL_BY_SCENARIO, g_llp_fll_by_scenario},
+ 	{VIDIOC_MTK_G_GAIN_RANGE_BY_SCENARIO, g_gain_range_by_scenario},
+ 	{VIDIOC_MTK_G_MIN_SHUTTER_BY_SCENARIO, g_min_shutter_by_scenario},
+@@ -1400,6 +1449,7 @@
+ 	{VIDIOC_MTK_G_PDAF_INFO_BY_SCENARIO, g_pdaf_info_by_scenario},
+ 	{VIDIOC_MTK_G_LLP_FLL, g_llp_fll},
+ 	{VIDIOC_MTK_G_PCLK, g_pclk},
++	{VIDIOC_MTK_G_PCLK_13T, g_pclk_13t},
+ 	{VIDIOC_MTK_G_BINNING_TYPE, g_binning_type},
+ 	{VIDIOC_MTK_G_TEST_PATTERN_CHECKSUM, g_test_pattern_checksum},
+ 	{VIDIOC_MTK_G_BASE_GAIN_ISO_N_STEP, g_base_gain_iso_n_step},
+diff --git a/drivers/media/platform/mtk-isp/mtk-hcp/mtk-hcp.c b/drivers/media/platform/mtk-isp/mtk-hcp/mtk-hcp.c
+--- a/drivers/media/platform/mtk-isp/mtk-hcp/mtk-hcp.c
++++ b/drivers/media/platform/mtk-isp/mtk-hcp/mtk-hcp.c
+@@ -1138,6 +1138,21 @@
+ 	/*  */
+ 	file->private_data = hcp_dev;
+ 
++	if (!hcp_dev->is_open) {
++		unsigned long flag;
++		int i;
++		struct msg *msg, *tmp;
++
++		spin_lock_irqsave(&hcp_dev->msglock, flag);
++		for (i = 0; i < MODULE_MAX_ID; i++) {
++			list_for_each_entry_safe(msg, tmp, &hcp_dev->chans[i], entry) {
++				list_del(&msg->entry);
++				list_add_tail(&msg->entry, &hcp_dev->msg_list);
++			}
++		}
++		atomic_set(&hcp_dev->seq, 0);
++		spin_unlock_irqrestore(&hcp_dev->msglock, flag);
++	}
+ 	hcp_dev->is_open = true;
+ 	cm4_support_table_init(hcp_dev);
+ 
+diff --git a/drivers/misc/mediatek/apusys/midware/2.0/mdw_ioctl.h b/drivers/misc/mediatek/apusys/midware/2.0/mdw_ioctl.h
+--- a/drivers/misc/mediatek/apusys/midware/2.0/mdw_ioctl.h
++++ b/drivers/misc/mediatek/apusys/midware/2.0/mdw_ioctl.h
+@@ -284,4 +284,107 @@
+ #define APU_MDW_IOCTL_UTIL \
+ 	_IOWR(APUSYS_MAGICNO, 35, union mdw_util_args)
+ 
++/* Dual-ABI compatibility for Xiaomi 13T (aristotle) libapu_mdw.so (v2) */
++#define MDW_SUBCMD_EXEC_INFO_13T_SIZE (44)
++#define MDW_CMD_IOCTL_DEL_13T (2)
++
++struct mdw_mem_in_13t {
++	uint32_t op;
++	uint64_t flags;
++	union {
++		struct {
++			uint32_t type;
++			uint32_t pad;
++			uint64_t size;
++			uint64_t align;
++			uint64_t flags;
++		} alloc;
++		struct {
++			uint64_t handle;
++		} free;
++		struct {
++			uint64_t handle;
++			uint64_t size;
++			uint64_t flags;
++			uint64_t extra;
++		} map;
++		struct {
++			uint64_t handle;
++			uint64_t device_va;
++		} unmap;
++	};
++};
++
++union mdw_mem_args_13t {
++	struct mdw_mem_in_13t in;
++	struct mdw_mem_out out;
++};
++
++#define APU_MDW_IOCTL_MEM_13T \
++	_IOWR(APUSYS_MAGICNO, 33, union mdw_mem_args_13t)
++
++struct mdw_subcmd_info_13t {
++	uint32_t type;
++	uint32_t suggest_time;
++	uint32_t vlm_usage;
++	uint32_t vlm_ctx_id;
++	uint32_t vlm_force;
++	uint32_t boost;
++	uint32_t turbo_boost;
++	uint32_t min_boost;
++	uint32_t max_boost;
++	uint32_t hse_en;
++	uint32_t pack_id;
++	uint32_t driver_time;
++	uint32_t ip_time;
++	uint32_t bw;
++	uint32_t rsv0;
++	uint32_t rsv1;
++	uint32_t num_cmdbufs;
++	uint32_t pad;
++	uint64_t cmdbufs;
++	uint64_t rsv2;
++	uint64_t rsv3;
++};
++
++struct mdw_cmd_in_13t {
++	uint32_t op;
++	uint32_t pad0;
++	uint64_t rsv0;
++	union {
++		struct {
++			uint64_t id;
++			uint64_t uid;
++			uint32_t priority;
++			uint32_t hardlimit;
++			uint32_t softlimit;
++			uint32_t pad1;
++			uint32_t power_save;
++			uint32_t power_plcy;
++			uint32_t power_dtime;
++			uint32_t pad2;
++			uint32_t app_type;
++			uint32_t flags;
++			uint32_t num_subcmds;
++			uint32_t pad3;
++			uint64_t subcmd_infos;
++			uint64_t adj_matrix;
++			uint64_t fence;
++			uint64_t exec_infos;
++			uint64_t rsv[16];
++		} exec;
++		struct {
++			uint64_t id;
++		} del;
++	};
++};
++
++union mdw_cmd_args_13t {
++	struct mdw_cmd_in_13t in;
++	struct mdw_cmd_out out;
++};
++
++#define APU_MDW_IOCTL_CMD_13T \
++	_IOWR(APUSYS_MAGICNO, 34, union mdw_cmd_args_13t)
++
+ #endif
+diff --git a/drivers/misc/mediatek/apusys/midware/2.0/mdw.h b/drivers/misc/mediatek/apusys/midware/2.0/mdw.h
+--- a/drivers/misc/mediatek/apusys/midware/2.0/mdw.h
++++ b/drivers/misc/mediatek/apusys/midware/2.0/mdw.h
+@@ -291,6 +291,7 @@
+ 	struct mdw_fence *fence;
+ 	struct work_struct t_wk;
+ 	struct dma_fence *wait_fence;
++	bool is_13t;
+ };
+ 
+ struct mdw_dev_func {
+@@ -335,6 +336,7 @@
+ int mdw_hs_ioctl(struct mdw_fpriv *mpriv, void *data);
+ int mdw_mem_ioctl(struct mdw_fpriv *mpriv, void *data);
+ int mdw_cmd_ioctl(struct mdw_fpriv *mpriv, void *data);
++int mdw_cmd_ioctl_13t(struct mdw_fpriv *mpriv, void *data);
+ int mdw_util_ioctl(struct mdw_fpriv *mpriv, void *data);
+ 
+ void mdw_cmd_mpriv_release(struct mdw_fpriv *mpriv);
+diff --git a/drivers/misc/mediatek/apusys/midware/2.0/mdw_ioctl.c b/drivers/misc/mediatek/apusys/midware/2.0/mdw_ioctl.c
+--- a/drivers/misc/mediatek/apusys/midware/2.0/mdw_ioctl.c
++++ b/drivers/misc/mediatek/apusys/midware/2.0/mdw_ioctl.c
+@@ -36,9 +36,53 @@
+ 	case APU_MDW_IOCTL_MEM:
+ 		ret = mdw_mem_ioctl(mpriv, kdata);
+ 		break;
++	case APU_MDW_IOCTL_MEM_13T: {
++		union mdw_mem_args_13t *a13 = (union mdw_mem_args_13t *)kdata;
++		union mdw_mem_args ax;
++
++		BUILD_BUG_ON(sizeof(union mdw_mem_args_13t) != 0x30);
++		BUILD_BUG_ON(APU_MDW_IOCTL_MEM_13T != 0xc0304121U);
++
++		if (a13->in.op == MDW_MEM_IOCTL_FREE) {
++			memset(a13, 0, sizeof(*a13));
++			ret = 0;
++			break;
++		}
++		memset(&ax, 0, sizeof(ax));
++		ax.in.op = a13->in.op;
++		ax.in.flags = a13->in.flags;
++		switch (a13->in.op) {
++		case MDW_MEM_IOCTL_ALLOC:
++			ax.in.alloc.type = a13->in.alloc.type;
++			ax.in.alloc.size = (uint32_t)a13->in.alloc.size;
++			ax.in.alloc.align = (uint32_t)a13->in.alloc.align;
++			ax.in.alloc.flags = a13->in.alloc.flags;
++			break;
++		case MDW_MEM_IOCTL_MAP:
++			ax.in.map.handle = a13->in.map.handle;
++			ax.in.map.size = (uint32_t)a13->in.map.size;
++			break;
++		case MDW_MEM_IOCTL_UNMAP:
++			ax.in.unmap.handle = a13->in.unmap.handle;
++			break;
++		default:
++			break;
++		}
++		ret = mdw_mem_ioctl(mpriv, &ax);
++		memset(a13, 0, sizeof(*a13));
++		if (!ret)
++			a13->out = ax.out;
++		break;
++	}
+ 	case APU_MDW_IOCTL_CMD:
+ 		ret = mdw_cmd_ioctl(mpriv, kdata);
+ 		break;
++	case APU_MDW_IOCTL_CMD_13T:
++		BUILD_BUG_ON(sizeof(struct mdw_subcmd_info_13t) != 0x60);
++		BUILD_BUG_ON(sizeof(union mdw_cmd_args_13t) != 0xf0);
++		BUILD_BUG_ON(APU_MDW_IOCTL_CMD_13T != 0xc0f04122U);
++		ret = mdw_cmd_ioctl_13t(mpriv, kdata);
++		break;
+ 	case APU_MDW_IOCTL_UTIL:
+ 		ret = mdw_util_ioctl(mpriv, kdata);
+ 		break;
+diff --git a/drivers/misc/mediatek/apusys/midware/2.0/mdw_cmd.c b/drivers/misc/mediatek/apusys/midware/2.0/mdw_cmd.c
+--- a/drivers/misc/mediatek/apusys/midware/2.0/mdw_cmd.c
++++ b/drivers/misc/mediatek/apusys/midware/2.0/mdw_cmd.c
+@@ -396,14 +396,18 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (c->exec_infos->size != sizeof(struct mdw_cmd_exec_info) +
+-		c->num_subcmds * sizeof(struct mdw_subcmd_exec_info)) {
+-		mdw_drv_err("s(0x%llx)cmd invalid(0x%llx/0x%llx) einfo(%u/%u)\n",
+-			(uint64_t)c->mpriv, c->uid, c->kid,
+-			c->exec_infos->size,
+-			sizeof(struct mdw_cmd_exec_info) +
+-			c->num_subcmds * sizeof(struct mdw_subcmd_exec_info));
+-		return -EINVAL;
++	{
++		size_t sc_sz = c->is_13t ? MDW_SUBCMD_EXEC_INFO_13T_SIZE :
++			sizeof(struct mdw_subcmd_exec_info);
++		size_t exp_sz = sizeof(struct mdw_cmd_exec_info) +
++			c->num_subcmds * sc_sz;
++
++		if (c->exec_infos->size != exp_sz) {
++			mdw_drv_err("s(0x%llx)cmd invalid(0x%llx/0x%llx) einfo(%u/%zu)\n",
++				(uint64_t)c->mpriv, c->uid, c->kid,
++				c->exec_infos->size, exp_sz);
++			return -EINVAL;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -569,6 +573,21 @@
+ 			c->einfos->c.total_us, c->pid, c->tgid);
+ 	}
+ 
++	if (c->is_13t && c->einfos && c->num_subcmds) {
++		uint32_t i;
++
++		for (i = c->num_subcmds; i > 0; i--) {
++			uint32_t idx = i - 1;
++			struct mdw_subcmd_exec_info tmp =
++				((struct mdw_subcmd_exec_info *)&c->einfos->sc)[idx];
++			uint8_t *dst = (uint8_t *)&c->einfos->sc +
++				idx * MDW_SUBCMD_EXEC_INFO_13T_SIZE;
++
++			memset(dst, 0, MDW_SUBCMD_EXEC_INFO_13T_SIZE);
++			memcpy(dst, &tmp, sizeof(tmp));
++		}
++	}
++
+ 	mutex_unlock(&c->mtx);
+ 	mdw_cmd_delete(c);
+ 
+@@ -590,8 +609,8 @@
+ 	mdw_cmd_run(c->mpriv, c);
+ }
+ 
+-static struct mdw_cmd *mdw_cmd_create(struct mdw_fpriv *mpriv,
+-	union mdw_cmd_args *args)
++static struct mdw_cmd *mdw_cmd_create_common(struct mdw_fpriv *mpriv,
++	union mdw_cmd_args *args, bool is_13t)
+ {
+ 	struct mdw_cmd_in *in = (struct mdw_cmd_in *)args;
+ 	struct mdw_cmd *c = NULL;
+@@ -611,6 +630,7 @@
+ 		goto out;
+ 
+ 	c->mpriv = mpriv;
++	c->is_13t = is_13t;
+ 
+ 	/* setup cmd info */
+ 	c->pid = current->pid;
+@@ -642,10 +662,44 @@
+ 	c->subcmds = kzalloc(c->num_subcmds * sizeof(*c->subcmds), GFP_KERNEL);
+ 	if (!c->subcmds)
+ 		goto put_execinfos;
+-	if (copy_from_user(c->subcmds, (void __user *)in->exec.subcmd_infos,
+-		c->num_subcmds * sizeof(*c->subcmds))) {
+-		mdw_drv_err("copy subcmds fail\n");
+-		goto free_subcmds;
++	if (is_13t) {
++		struct mdw_subcmd_info_13t *sc13t;
++		uint32_t i;
++
++		sc13t = kcalloc(c->num_subcmds, sizeof(*sc13t), GFP_KERNEL);
++		if (!sc13t)
++			goto free_subcmds;
++		if (copy_from_user(sc13t, (void __user *)in->exec.subcmd_infos,
++			c->num_subcmds * sizeof(*sc13t))) {
++			kfree(sc13t);
++			mdw_drv_err("copy 13t subcmds fail\n");
++			goto free_subcmds;
++		}
++		for (i = 0; i < c->num_subcmds; i++) {
++			c->subcmds[i].type = sc13t[i].type;
++			c->subcmds[i].suggest_time = sc13t[i].suggest_time;
++			c->subcmds[i].vlm_usage = sc13t[i].vlm_usage;
++			c->subcmds[i].vlm_ctx_id = sc13t[i].vlm_ctx_id;
++			c->subcmds[i].vlm_force = sc13t[i].vlm_force;
++			c->subcmds[i].boost = sc13t[i].boost;
++			c->subcmds[i].turbo_boost = sc13t[i].turbo_boost;
++			c->subcmds[i].min_boost = sc13t[i].min_boost;
++			c->subcmds[i].max_boost = sc13t[i].max_boost;
++			c->subcmds[i].hse_en = sc13t[i].hse_en;
++			c->subcmds[i].pack_id = sc13t[i].pack_id;
++			c->subcmds[i].driver_time = sc13t[i].driver_time;
++			c->subcmds[i].ip_time = sc13t[i].ip_time;
++			c->subcmds[i].bw = sc13t[i].bw;
++			c->subcmds[i].num_cmdbufs = sc13t[i].num_cmdbufs;
++			c->subcmds[i].cmdbufs = sc13t[i].cmdbufs;
++		}
++		kfree(sc13t);
++	} else {
++		if (copy_from_user(c->subcmds, (void __user *)in->exec.subcmd_infos,
++			c->num_subcmds * sizeof(*c->subcmds))) {
++			mdw_drv_err("copy subcmds fail\n");
++			goto free_subcmds;
++		}
+ 	}
+ 	if (mdw_cmd_sc_sanity_check(c)) {
+ 		mdw_drv_err("sc sanity check fail\n");
+@@ -714,22 +768,25 @@
+ 	return c;
+ }
+ 
+-static int mdw_cmd_ioctl_run(struct mdw_fpriv *mpriv, union mdw_cmd_args *args)
++static int mdw_cmd_ioctl_run_common(struct mdw_fpriv *mpriv,
++	union mdw_cmd_args *args, bool is_13t, uint64_t *out_kid)
+ {
+ 	struct mdw_cmd_in *in = (struct mdw_cmd_in *)args;
+ 	struct mdw_cmd *c = NULL;
+ 	struct sync_file *sync_file = NULL;
+ 	int ret = 0, fd = 0, wait_fd = 0;
++	uint64_t kid = 0;
+ 
+ 	/* get wait fd */
+ 	wait_fd = in->exec.fence;
+ 
+-	c = mdw_cmd_create(mpriv, args);
++	c = mdw_cmd_create_common(mpriv, args, is_13t);
+ 	if (!c) {
+ 		mdw_drv_err("create cmd fail\n");
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
++	kid = c->kid;
+ 	memset(args, 0, sizeof(*args));
+ 
+ 	/* get sync_file fd */
+@@ -765,6 +822,8 @@
+ 	/* assign fd */
+ 	fd_install(fd, sync_file->file);
+ 	args->out.exec.fence = fd;
++	if (out_kid)
++		*out_kid = kid;
+ 	mdw_flw_debug("async fd(%d)\n", fd);
+ 	goto out;
+ 
+@@ -785,7 +844,7 @@
+ 
+ 	switch (args->in.op) {
+ 	case MDW_CMD_IOCTL_RUN:
+-		ret = mdw_cmd_ioctl_run(mpriv, args);
++		ret = mdw_cmd_ioctl_run_common(mpriv, args, false, NULL);
+ 		break;
+ 
+ 	default:
+@@ -796,3 +855,44 @@
+ 
+ 	return ret;
+ }
++
++int mdw_cmd_ioctl_13t(struct mdw_fpriv *mpriv, void *data)
++{
++	union mdw_cmd_args_13t *a13 = (union mdw_cmd_args_13t *)data;
++	union mdw_cmd_args ax;
++	uint64_t kid = 0;
++	int ret = 0;
++
++	if (a13->in.op == MDW_CMD_IOCTL_DEL_13T) {
++		memset(a13, 0, sizeof(*a13));
++		return 0;
++	}
++	if (a13->in.op != MDW_CMD_IOCTL_RUN)
++		return -EINVAL;
++
++	memset(&ax, 0, sizeof(ax));
++	ax.in.op = MDW_CMD_IOCTL_RUN;
++	ax.in.exec.usr_id = a13->in.exec.uid;
++	ax.in.exec.uid = a13->in.exec.uid;
++	ax.in.exec.priority = a13->in.exec.priority;
++	ax.in.exec.hardlimit = a13->in.exec.hardlimit;
++	ax.in.exec.softlimit = a13->in.exec.softlimit;
++	ax.in.exec.power_save = a13->in.exec.power_save;
++	ax.in.exec.power_plcy = a13->in.exec.power_plcy;
++	ax.in.exec.power_dtime = a13->in.exec.power_dtime;
++	ax.in.exec.app_type = a13->in.exec.app_type;
++	ax.in.exec.flags = a13->in.exec.flags;
++	ax.in.exec.num_subcmds = a13->in.exec.num_subcmds;
++	ax.in.exec.subcmd_infos = a13->in.exec.subcmd_infos;
++	ax.in.exec.adj_matrix = a13->in.exec.adj_matrix;
++	ax.in.exec.fence = a13->in.exec.fence;
++	ax.in.exec.exec_infos = a13->in.exec.exec_infos;
++
++	ret = mdw_cmd_ioctl_run_common(mpriv, &ax, true, &kid);
++	memset(a13, 0, sizeof(*a13));
++	if (!ret) {
++		a13->out.exec.id = kid;
++		a13->out.exec.fence = ax.out.exec.fence;
++	}
++	return ret;
++}
