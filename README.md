@@ -1,6 +1,6 @@
 # xaga-vendor-port-aristotle
 
-基于 **Xiaomi 13T (`aristotle`, MT6895, VNDK `202504`)** 重构 **Redmi Note 11T Pro / Pro+ (`xaga` / `xagapro` / `xagain` / `xagaproin`, MT6895)** 新版 `vendor` + `odm` 分区，并配套 **Linux 7.3 ACK (`7.3.0-4k-ArcaneKernel`)** 双 ABI 内核模块补丁与构建/打包脚本。
+基于 **Xiaomi 13T (`aristotle`, MT6895, VNDK `202504`)** 重构 **Xiaomi 12 Pro Dimensity (`daumier`, MT6983)** 新版 `vendor` + `odm` 分区，并配套 **Linux 6.12 ACK (`-BakaKernel`)** 双 ABI 内核模块补丁与构建/打包脚本。
 
 > 本仓库保存重构工程的脚本、内核驱动补丁、审计报告与构建产物校验清单；大体积分区镜像（`.img` / `.zip`）、内核 `.ko` 产物及调试日志均已通过 `.gitignore` 忽略。
 
@@ -26,7 +26,7 @@
 ## 核心改动与适配内容
 
 ### 1. Vendor / ODM 重构 (`aristotle` → `xaga`)
-- **4-SKU 设备身份适配**：支持 `xaga` / `xagapro` / `xagain` / `xagaproin`，`ro.vendor.api_level=202504`。
+- **4-SKU 设备身份适配**：支持 `daumier`，`ro.vendor.api_level=202504`。
 - **Beanpod / Microtrust iSEE TEE 替换**：将 13T 的 MiTEE 整体替换为 xaga 原生 Beanpod iSEE TEE（22 个 TA、KeyMint 1.0、Gatekeeper 1.0、Widevine 1.4、Soter 1.0、THH 2.0、`fidoca_isee`、`mlipayd_isee@1.1`、`mtd_isee@1.3`、`mrmd_isee`）。
 - **侧边指纹**：适配 FPC1022（AIDL V4 `mfp-daemon` 补丁 + `fingerprint.fpc_isee.so`）。
 - **显示 / 音频 / 震动 / 通信 / 充电**：
