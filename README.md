@@ -1,4 +1,4 @@
-# xaga-vendor-port-aristotle
+# daumier-vendor-port-aristotle
 
 基于 **Xiaomi 13T (`aristotle`, MT6895, VNDK `202504`)** 重构 **Xiaomi 12 Pro Dimensity (`daumier`, MT6983)** 新版 `vendor` + `odm` 分区，并配套 **Linux 6.12 ACK (`-BakaKernel`)** 双 ABI 内核模块补丁与构建/打包脚本。
 
